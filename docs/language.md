@@ -186,6 +186,33 @@ plane {} }` is a hemisphere.
 
 Faces where a cut is made take the material of the shape that made the cut.
 
+### Metaballs: `blob`
+
+A `blob` melts soft shapes together. Use it for organic forms: creatures,
+liquids, clay, smooth joints.
+
+```
+blob {
+  sphere   { center <0, 1, 0>  radius 0.4 }
+  cylinder { from <0, 1, 0>  to <0.8, 0.2, 0>  radius 0.12 }
+  sphere   { center <0.1, 1.1, 0.4>  radius 0.15  negative true }  // a dent
+  reach 2
+  material plastic
+}
+```
+
+- Only `sphere` and `cylinder` go inside, with their usual properties and
+  transforms (so `scale` makes ellipsoids). Cylinders get **rounded ends**
+  that extend past `from` and `to` by `radius`.
+- `radius` is the size a shape has on its own. Where shapes are close they
+  swell and join; small ones inside a big one add a gentle bulge.
+- `negative true` on a shape pushes the surface away instead.
+- `reach` (default 2, from 1.1 to 10) is how far each shape pulls on others,
+  in multiples of its radius: 1.3 = tight joints, 2 = smooth, 4 = very gooey.
+- The whole blob has one `material`; shapes inside can't have their own.
+
+A blob is an exact solid like the others, so it works inside CSG.
+
 ## Materials
 
 ```

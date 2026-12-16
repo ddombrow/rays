@@ -1,6 +1,7 @@
 //! CPU path tracer: unidirectional, next-event estimation with multiple
 //! importance sampling, Russian roulette.
 
+pub mod blob;
 pub mod bsdf;
 pub mod denoise;
 pub mod geometry;

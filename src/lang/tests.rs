@@ -132,8 +132,18 @@ fn equal_materials_are_shared() {
 }
 
 #[test]
+fn blob_lowers_to_parts() {
+    let s = ok("blob { reach 3  sphere { radius 0.5 }  cylinder { to <0, 2, 0> radius 0.25 negative true }  translate <1, 0, 0> }");
+    let Node::Blob { reach, parts, .. } = &s.objects[0] else { panic!() };
+    assert_eq!((*reach, parts.len()), (3.0, 2));
+    assert_eq!(parts[0].transform.w_axis.x, 1.0);
+    assert_eq!((parts[0].length, parts[1].length), (0.0, 8.0));
+    assert!(!parts[0].negative && parts[1].negative);
+}
+
+#[test]
 fn scene_survives_json() {
-    let s = ok("difference { box { } cone { } torus { } }\nsun { }");
+    let s = ok("blob { sphere { } }\ndifference { box { } cone { } torus { } }\nsun { }");
     let a = serde_json::to_string(&s).unwrap();
     let back: Scene = serde_json::from_str(&a).unwrap();
     assert_eq!(a, serde_json::to_string(&back).unwrap());
@@ -209,4 +219,14 @@ fn misplaced_blocks() {
     fails("material { }", 1, 1, &["a material on its own does nothing"]);
     fails("camera { }\ncamera { }", 2, 1, &["only have one camera"]);
     fails("union { }", 1, 1, &["has no shapes inside it"]);
+}
+
+#[test]
+fn blob_errors() {
+    fails("blob { }", 1, 1, &["no shapes inside it"]);
+    fails("blob { sphere { negative true } }", 1, 1, &["every shape in this `blob` is negative"]);
+    fails("blob { box { } }", 1, 8, &["can't contain a `box`", "use `union`"]);
+    fails("blob { sphere { material gold } }", 1, 17, &["move `material` up"]);
+    fails("blob { reach 1 sphere { } }", 1, 8, &["between 1.1 and 10"]);
+    fails("blob { sphere { raduis 1 } }", 1, 17, &["did you mean `radius`"]);
 }

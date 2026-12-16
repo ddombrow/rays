@@ -139,6 +139,18 @@ impl Default for Material {
     }
 }
 
+/// One soft shape in a blob: everything within radius 1 of the segment
+/// from the origin to (0, `length`, 0), before `transform`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobPart {
+    /// 0 for a sphere.
+    pub length: f64,
+    pub transform: DMat4,
+    /// Pushes the surface away instead of adding to it.
+    #[serde(default)]
+    pub negative: bool,
+}
+
 /// Canonical shapes, all in their own local space:
 /// - `Sphere`: unit sphere at the origin
 /// - `Cube`: the cube [-1, 1]³
@@ -177,4 +189,7 @@ pub enum Node {
         light: Option<usize>,
     },
     Csg { op: CsgOp, children: Vec<Node> },
+    /// Metaballs; see `render::blob` for the field. `reach` (> 1) is how far
+    /// each part's influence extends, in multiples of its radius.
+    Blob { reach: f64, parts: Vec<BlobPart>, material: usize },
 }

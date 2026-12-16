@@ -13,7 +13,7 @@ the result and iterate.
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
   intersection returning *segments*, so CSG is set operations on segment
-  lists (POV-Ray's approach). `bsdf.rs` material model, `lights.rs` NEE,
+  lists (POV-Ray's approach). `blob.rs` metaballs, also exact segments. `bsdf.rs` material model, `lights.rs` NEE,
   `world.rs` BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
 - `src/render/denoise.rs` — OIDN denoising with prefiltered albedo/normal
   guides; `radiance()` records the guides (through mirrors and clear glass).
@@ -74,7 +74,7 @@ lighting and materials before calling a scene done.
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. Metaballs / implicit surfaces (ray-traced directly; root finding as for the torus).
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. General implicit surfaces: not yet.
 3. Poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
 4. Spline patches and NURBS (truck), with high-level builders (loft, revolve, sweep).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.

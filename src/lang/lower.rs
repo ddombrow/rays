@@ -6,7 +6,7 @@ use super::error::{suggest, Error, Span};
 use super::eval::{Block, Item, Value};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -185,6 +185,75 @@ fn transforms(b: &Block) -> Result<DMat4, Error> {
         m = step * m;
     }
     Ok(m)
+}
+
+/// Metaballs: `sphere` and `cylinder` children become soft parts.
+fn blob(b: &Block, world: DMat4, material: usize) -> Result<Node, Error> {
+    let mut reach = 2.0;
+    let mut parts = Vec::new();
+    for it in &b.items {
+        match (it.key.as_str(), &it.value) {
+            ("reach", _) => {
+                reach = as_num(it)?;
+                if !(1.1..=10.0).contains(&reach) {
+                    return Err(Error::new(it.span, format!("`reach` must be between 1.1 and 10, got {reach}"))
+                        .hint("it is how far each shape pulls on others, in multiples of its radius: 1.3 = tight joints, 2 = smooth, 4 = very gooey"));
+                }
+            }
+            ("sphere" | "cylinder", Value::Block(c)) => parts.push(blob_part(c, world)?),
+            ("sphere" | "cylinder", _) => {
+                return Err(Error::new(it.span, format!("`{}` inside `blob` must be a block", it.key)));
+            }
+            _ => {}
+        }
+    }
+    if parts.iter().all(|p| p.negative) {
+        let msg = if parts.is_empty() { "`blob` has no shapes inside it" } else { "every shape in this `blob` is negative, so nothing is left" };
+        return Err(Error::new(b.span, msg).hint("add a shape: `blob { sphere { radius 0.5 } }`"));
+    }
+    Ok(Node::Blob { reach, parts, material })
+}
+
+fn blob_part(b: &Block, world: DMat4) -> Result<BlobPart, Error> {
+    if let Some(it) = b.items.iter().find(|i| i.key == "material") {
+        return Err(Error::new(it.span, "shapes inside a blob can't have their own material")
+            .hint("the whole blob shares one: move `material` up into the `blob` block"));
+    }
+    let sphere = b.kind == "sphere";
+    let mut allowed = if sphere { vec!["center", "radius"] } else { vec!["from", "to", "radius"] };
+    allowed.push("negative");
+    allowed.extend(TRANSFORMS);
+    check_keys(b, &allowed, false)?;
+
+    let (mut center, mut from, mut to) = (DVec3::ZERO, DVec3::ZERO, DVec3::Y);
+    let mut radius = if sphere { 1.0 } else { 0.5 };
+    let mut negative = false;
+    for it in &b.items {
+        match it.key.as_str() {
+            "center" => center = as_vec(it)?,
+            "from" => from = as_vec(it)?,
+            "to" => to = as_vec(it)?,
+            "radius" => radius = positive(it, as_num(it)?)?,
+            "negative" => {
+                negative = match &it.value {
+                    Value::Bool(v) => *v,
+                    v => return Err(Error::new(it.span, format!("`negative` must be true or false, got a {}", v.type_name()))),
+                }
+            }
+            _ => {}
+        }
+    }
+    let (base, length) = if sphere {
+        (DMat4::from_translation(center), 0.0)
+    } else {
+        let axis = to - from;
+        if axis.length() < 1e-12 {
+            return Err(Error::new(b.span, "`cylinder` has the same `from` and `to`"));
+        }
+        (DMat4::from_translation(from) * DMat4::from_quat(rot_y_to(axis)), axis.length() / radius)
+    };
+    let transform = world * transforms(b)? * base * DMat4::from_scale(DVec3::splat(radius));
+    Ok(BlobPart { length, transform, negative })
 }
 
 impl Lowerer {
@@ -438,11 +507,18 @@ impl Lowerer {
             "cone" => &["from", "to", "radius", "top_radius"],
             "plane" => &["normal", "offset"],
             "torus" => &["center", "normal", "major", "minor"],
+            "blob" => &["reach", "sphere", "cylinder"],
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();
         allowed.extend(TRANSFORMS);
         allowed.push("material");
+        if b.kind == "blob"
+            && let Some(it) = b.items.iter().find(|i| GEOMETRY.contains(&i.key.as_str()) && !params.contains(&i.key.as_str()))
+        {
+            return Err(Error::new(it.span, format!("a blob can't contain a `{}`", it.key))
+                .hint("blobs are made of `sphere` and `cylinder` blocks; use `union` to combine a blob with other shapes"));
+        }
         check_keys(b, &allowed, csg)?;
 
         let user = transforms(b)?;
@@ -463,6 +539,10 @@ impl Lowerer {
             }
         }
         let world = parent * user;
+
+        if b.kind == "blob" {
+            return blob(b, world, mat);
+        }
 
         if csg {
             let op = match b.kind.as_str() {

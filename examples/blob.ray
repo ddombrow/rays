@@ -1,0 +1,50 @@
+// Metaballs: soft shapes that melt together.
+
+settings { width 800  height 450  samples 128 }
+
+camera {
+  position <0, 1.6, 6>
+  look_at  <0, 0.75, 0>
+  fov 32
+}
+
+sky { zenith #5a7fb0  horizon #e8eef5  ground #3a3530 }
+sphere_light { center <-3, 5, 4>  radius 0.8  power 1500 }
+
+plane { material { color #b8b2a8  roughness 0.7 } }
+
+// molten gold: a clump of random balls
+blob {
+  for i in 0..14 {
+    sphere {
+      center <rand(i, 1) * 1.1 - 0.55, rand(i, 2) * 1.0 + 0.25, rand(i, 3) * 0.8 - 0.4>
+      radius 0.14 + 0.1 * rand(i, 4)
+    }
+  }
+  material gold
+  translate <-1.8, 0, 0>
+}
+
+// a little figure: rods for limbs, balls for head and belly
+blob {
+  reach 1.6
+  sphere   { center <0, 0.75, 0>  radius 0.34 }
+  sphere   { center <0, 1.35, 0>  radius 0.24 }
+  cylinder { from <0, 0.6, 0>  to <-0.28, 0.12, 0.05>  radius 0.12 }
+  cylinder { from <0, 0.6, 0>  to <0.28, 0.12, 0.05>   radius 0.12 }
+  cylinder { from <0, 0.95, 0> to <-0.6, 1.25, 0.1>    radius 0.09 }
+  cylinder { from <0, 0.95, 0> to <0.6, 0.75, 0.1>     radius 0.09 }
+  material plastic { color #d9482b }
+}
+
+// blobs are solids, so CSG works: a glass blob with a flat, cut base
+difference {
+  blob {
+    sphere { center <0, 0.3, 0>      radius 0.5 }
+    sphere { center <0.25, 0.95, 0>  radius 0.3 }
+    sphere { center <-0.3, 0.75, 0.35>  radius 0.22  negative true }   // a dent
+  }
+  plane { }
+  material glass { color #bfe6ee }
+  translate <1.8, 0.001, 0>
+}

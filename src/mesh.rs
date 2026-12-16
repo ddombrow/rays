@@ -5,7 +5,8 @@
 use glam::{DMat4, DVec3};
 use manifold3d::{CrossSection, Manifold};
 
-use crate::scene::{CsgOp, Node, Scene, Shape};
+use crate::render::blob::Field;
+use crate::scene::{BlobPart, CsgOp, Node, Scene, Shape};
 
 /// Triangles of one object that share a material.
 pub struct MeshPart {
@@ -44,6 +45,21 @@ fn z_to_y(m: Manifold) -> Manifold {
     m.rotate(-90.0, 0.0, 0.0)
 }
 
+/// Mesh a blob's surface on a grid fine enough for its thinnest part, but
+/// at most ~100 cells along the longest side.
+fn blob(reach: f64, parts: &[BlobPart]) -> Manifold {
+    let field = Field::new(reach, parts);
+    let b = field.bounds;
+    let thinnest = parts
+        .iter()
+        .flat_map(|p| [p.transform.x_axis, p.transform.y_axis, p.transform.z_axis])
+        .map(|axis| axis.truncate().length())
+        .fold(f64::INFINITY, f64::min);
+    let edge = (thinnest / 6.0).max((b.max - b.min).max_element() / 100.0);
+    let f = |x, y, z| field.eval(DVec3::new(x, y, z)).0;
+    Manifold::from_sdf(f, (b.min.to_array(), b.max.to_array()), edge, 0.0, edge * 0.01)
+}
+
 struct Mesher<'a> {
     detail: &'a Detail,
     /// Manifold original ID → material index.
@@ -69,14 +85,20 @@ impl Mesher<'_> {
         }
     }
 
+    /// Record which material the triangles of `m` have.
+    fn tag(&mut self, m: Manifold, material: usize) -> Manifold {
+        let id = self.id_material.len() as i32 + 1;
+        self.id_material.push((id as u32, material));
+        m.as_original(id)
+    }
+
     fn node(&mut self, node: &Node) -> Manifold {
         match node {
             Node::Primitive { shape, transform, material, .. } => {
                 let m = self.primitive(*shape).transform(&affine(transform));
-                let id = self.id_material.len() as i32 + 1;
-                self.id_material.push((id as u32, *material));
-                m.as_original(id)
+                self.tag(m, *material)
             }
+            Node::Blob { reach, parts, material } => self.tag(blob(*reach, parts), *material),
             Node::Csg { op, children } => {
                 let kids: Vec<Manifold> = children.iter().map(|c| self.node(c)).collect();
                 match op {
@@ -144,6 +166,19 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_mesh_matches_the_surface() {
+        let scene = crate::lang::compile("blob { sphere { radius 0.5 } translate <0, 1, 0> }").unwrap();
+        let parts = mesh_scene(&scene, &Detail::default());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].positions.len() > 100);
+        for (p, n) in parts[0].positions.iter().zip(&parts[0].normals) {
+            let d = DVec3::new(p[0] as f64, p[1] as f64 - 1.0, p[2] as f64);
+            assert!((d.length() - 0.5).abs() < 0.01, "vertex at radius {}", d.length());
+            assert!(d.dot(DVec3::new(n[0] as f64, n[1] as f64, n[2] as f64)) > 0.0, "normals point out");
+        }
+    }
 
     #[test]
     fn drilled_cube_has_triangles_and_materials() {

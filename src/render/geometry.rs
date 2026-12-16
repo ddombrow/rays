@@ -6,6 +6,7 @@
 use glam::{DMat3, DMat4, DVec3};
 use smallvec::SmallVec;
 
+use super::blob::Field;
 use crate::scene::{CsgOp, Node, Shape};
 
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +93,7 @@ pub struct Prim {
 pub enum Solid {
     Prim(Prim),
     Csg(Box<Csg>),
+    Blob { field: Box<Field>, mat: u32 },
 }
 
 pub struct Csg {
@@ -131,6 +133,9 @@ impl Solid {
                 let kid_bounds = kids.iter().map(|k| k.bounds()).collect();
                 Solid::Csg(Box::new(Csg { op: *op, kids, kid_bounds }))
             }
+            Node::Blob { reach, parts, material } => {
+                Solid::Blob { field: Box::new(Field::new(*reach, parts)), mat: *material as u32 }
+            }
         }
     }
 
@@ -153,6 +158,7 @@ impl Solid {
                 };
                 Some(local.transformed(&p.to_local.inverse()))
             }
+            Solid::Blob { field, .. } => Some(field.bounds),
             Solid::Csg(c) => {
                 let bs = &c.kid_bounds;
                 match c.op {
@@ -186,6 +192,7 @@ impl Solid {
                     out.push(p.to_world(l));
                 }
             }
+            Solid::Blob { field, mat } => field.segs(ray, tmin, tmax, *mat, out),
             Solid::Csg(c) => {
                 let misses = |i: usize| matches!(c.kid_bounds[i], Some(b) if b.hit(ray.o, inv_d, tmin, tmax).is_none());
                 let mut acc = Segs::new();
