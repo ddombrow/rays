@@ -26,6 +26,8 @@ the result and iterate.
   reload on save, `--screenshot` for headless-ish checks. Approximate on
   purpose: metals are flattened (no environment map), glass is just
   transparent, planes are 100 m squares.
+- `src/lang/tests.rs` — language tests, including exact error positions and
+  hints. Add a case when adding a property or an error message.
 - `docs/language.md` — the language reference. **Keep it in sync** with
   `lower.rs` when adding properties or blocks.
 - `examples/` — scenes.

@@ -7,11 +7,28 @@ pub mod lexer;
 pub mod lower;
 pub mod parser;
 
+#[cfg(test)]
+mod tests;
+
 use crate::scene::Scene;
 pub use error::Error;
 
 /// Compile scene source text into the scene IR.
+///
+/// Runs on its own thread with a generous stack, so that deeply recursive
+/// scene functions reach the evaluator's depth limit (a proper error)
+/// rather than overflowing the stack.
 pub fn compile(src: &str) -> Result<Scene, Error> {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || compile_here(src));
+        match worker.expect("can start a thread").join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+fn compile_here(src: &str) -> Result<Scene, Error> {
     let toks = lexer::lex(src)?;
     let stmts = parser::parse(toks)?;
     let root = eval::eval_program(&stmts, eval::prelude())?;

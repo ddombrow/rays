@@ -227,6 +227,9 @@ impl Evaluator {
                 let mut e = Error::new(span, format!("unknown block `{name}`"));
                 if let Some(s) = suggest(name, candidates) {
                     e = e.hint(format!("did you mean `{s}`?"));
+                } else if body.is_empty() {
+                    // `sphere { radius }` parses as placing a block named `radius`
+                    e = e.hint(format!("if `{name}` is a property, it needs a value: `{name} 1`"));
                 } else {
                     e = e.hint(format!("block kinds are: {}", BLOCK_KINDS.join(", ")));
                 }
@@ -513,7 +516,12 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
         }
         "clamp" => {
             arity(3)?;
-            Value::Num(n(0)?.clamp(n(1)?, n(2)?))
+            let (x, lo, hi) = (n(0)?, n(1)?, n(2)?);
+            if lo > hi || lo.is_nan() || hi.is_nan() {
+                return Err(Error::new(span, format!("`clamp` needs its low limit below its high limit, got {lo} and {hi}"))
+                    .hint("the order is clamp(x, low, high)"));
+            }
+            Value::Num(x.clamp(lo, hi))
         }
         "mix" => {
             arity(3)?;

@@ -91,16 +91,26 @@ fn check_keys(b: &Block, allowed: &[&str], children: bool) -> Result<(), Error> 
     Ok(())
 }
 
+/// Catches the results of 1/0, sqrt(-1) and the like.
+fn finite(it: &Item, v: DVec3) -> Result<DVec3, Error> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(Error::new(it.span, format!("`{}` is infinite or not a number", it.key))
+            .hint("check for division by zero, or the square root or logarithm of a negative number"))
+    }
+}
+
 fn as_num(it: &Item) -> Result<f64, Error> {
     match &it.value {
-        Value::Num(n) => Ok(*n),
+        Value::Num(n) => finite(it, DVec3::splat(*n)).map(|v| v.x),
         v => Err(Error::new(it.span, format!("`{}` must be a number, got a {}", it.key, v.type_name()))),
     }
 }
 
 fn as_vec(it: &Item) -> Result<DVec3, Error> {
     match &it.value {
-        Value::Vec(v) => Ok(*v),
+        Value::Vec(v) => finite(it, *v),
         v => Err(Error::new(it.span, format!("`{}` must be a vector <x, y, z>, got a {}", it.key, v.type_name()))),
     }
 }
@@ -108,15 +118,15 @@ fn as_vec(it: &Item) -> Result<DVec3, Error> {
 /// A vector, or a number meaning the same value on all three axes.
 fn as_vec_or_num(it: &Item) -> Result<DVec3, Error> {
     match &it.value {
-        Value::Num(n) => Ok(DVec3::splat(*n)),
+        Value::Num(n) => finite(it, DVec3::splat(*n)),
         _ => as_vec(it),
     }
 }
 
 fn as_color(it: &Item) -> Result<DVec3, Error> {
     match &it.value {
-        Value::Vec(v) => Ok(srgb_to_linear(*v)),
-        Value::Num(n) => Ok(srgb_to_linear(DVec3::splat(*n))),
+        Value::Vec(v) => finite(it, *v).map(srgb_to_linear),
+        Value::Num(n) => finite(it, DVec3::splat(*n)).map(srgb_to_linear),
         v => Err(Error::new(it.span, format!("`{}` must be a color (#rrggbb, rgb(r, g, b) or <r, g, b>), got a {}", it.key, v.type_name()))),
     }
 }
@@ -147,6 +157,34 @@ fn unit(it: &Item, v: f64) -> Result<f64, Error> {
 /// Rotation taking +Y to `dir` (normalized).
 fn rot_y_to(dir: DVec3) -> DQuat {
     DQuat::from_rotation_arc(DVec3::Y, dir.normalize())
+}
+
+/// The block's transforms, applied in the order written.
+fn transforms(b: &Block) -> Result<DMat4, Error> {
+    let mut m = DMat4::IDENTITY;
+    for it in &b.items {
+        let step = match it.key.as_str() {
+            "translate" => DMat4::from_translation(as_vec(it)?),
+            "rotate" => {
+                let r = as_vec(it)?;
+                DMat4::from_quat(
+                    DQuat::from_rotation_z(r.z.to_radians())
+                        * DQuat::from_rotation_y(r.y.to_radians())
+                        * DQuat::from_rotation_x(r.x.to_radians()),
+                )
+            }
+            "scale" => {
+                let s = as_vec_or_num(it)?;
+                if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 {
+                    return Err(Error::new(it.span, "scale can't be zero on any axis"));
+                }
+                DMat4::from_scale(s)
+            }
+            _ => continue,
+        };
+        m = step * m;
+    }
+    Ok(m)
 }
 
 impl Lowerer {
@@ -184,6 +222,9 @@ impl Lowerer {
         }
         if (c.position - c.look_at).length() < 1e-9 {
             return Err(Error::new(b.span, "camera position and look_at are the same point"));
+        }
+        if c.up.length() < 1e-12 {
+            return Err(Error::new(b.span, "camera `up` can't be <0, 0, 0>"));
         }
         if c.up.normalize().cross((c.look_at - c.position).normalize()).length() < 1e-6 {
             return Err(Error::new(b.span, "camera looks straight along its `up` vector")
@@ -353,8 +394,8 @@ impl Lowerer {
                     m.color = match &it.value {
                         Value::Block(p) if p.kind == "checker" => {
                             check_keys(p, &["a", "b", "size"], false)?;
-                            let mut a = DVec3::splat(0.9);
-                            let mut bb = DVec3::splat(0.1);
+                            let mut a = srgb_to_linear(DVec3::splat(0.9));
+                            let mut bb = srgb_to_linear(DVec3::splat(0.1));
                             let mut size = 1.0;
                             for pi in &p.items {
                                 match pi.key.as_str() {
@@ -364,7 +405,7 @@ impl Lowerer {
                                     _ => unreachable!(),
                                 }
                             }
-                            ColorSource::Checker { a: srgb_to_linear(a), b: srgb_to_linear(bb), size }
+                            ColorSource::Checker { a, b: bb, size }
                         }
                         _ => ColorSource::Solid { color: as_color(it)? },
                     }
@@ -404,40 +445,21 @@ impl Lowerer {
         allowed.push("material");
         check_keys(b, &allowed, csg)?;
 
-        // Transforms apply in the order written, after the shape itself.
-        let mut user = DMat4::IDENTITY;
+        let user = transforms(b)?;
         let mut mat = parent_mat;
         for it in &b.items {
-            match it.key.as_str() {
-                "translate" => user = DMat4::from_translation(as_vec(it)?) * user,
-                "rotate" => {
-                    let r = as_vec(it)?;
-                    let q = DQuat::from_rotation_z(r.z.to_radians())
-                        * DQuat::from_rotation_y(r.y.to_radians())
-                        * DQuat::from_rotation_x(r.x.to_radians());
-                    user = DMat4::from_quat(q) * user;
-                }
-                "scale" => {
-                    let s = as_vec_or_num(it)?;
-                    if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 {
-                        return Err(Error::new(it.span, "scale can't be zero on any axis"));
-                    }
-                    user = DMat4::from_scale(s) * user;
-                }
-                "material" => {
-                    mat = match &it.value {
-                        Value::Block(m) if m.kind == "material" => self.material(m)?,
-                        v => {
-                            let what = match v {
-                                Value::Block(o) => format!("a `{}` block", o.kind),
-                                v => format!("a {}", v.type_name()),
-                            };
-                            return Err(Error::new(it.span, format!("`material` needs a material, got {what}"))
-                                .hint("use a preset like `material gold`, or `material { color #ff0000 roughness 0.3 }`"));
-                        }
+            if it.key == "material" {
+                mat = match &it.value {
+                    Value::Block(m) if m.kind == "material" => self.material(m)?,
+                    v => {
+                        let what = match v {
+                            Value::Block(o) => format!("a `{}` block", o.kind),
+                            v => format!("a {}", v.type_name()),
+                        };
+                        return Err(Error::new(it.span, format!("`material` needs a material, got {what}"))
+                            .hint("use a preset like `material gold`, or `material { color #ff0000 roughness 0.3 }`"));
                     }
                 }
-                _ => {}
             }
         }
         let world = parent * user;

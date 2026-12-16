@@ -199,7 +199,7 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
                         }
                         eprintln!("reloaded: {} triangles in {:.0} ms", built.triangles, t.elapsed().as_secs_f64() * 1000.0);
                     }
-                    Err(e) => eprint!("{e}(keeping the last good scene)\n"),
+                    Err(e) => eprintln!("{e}(keeping the last good scene)"),
                 }
             }
         }
