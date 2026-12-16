@@ -1,0 +1,4 @@
+[env]
+# Open Image Denoise, fetched by scripts/fetch-oidn.sh (`just setup`).
+# Override by setting OIDN_DIR in the environment.
+OIDN_DIR = { value = "third_party/oidn-2.5.1.x86_64.linux", relative = true, force = false }

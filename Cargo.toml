@@ -1,0 +1,15 @@
+[package]
+name = "rays"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glam = { version = "0.34.3", features = ["serde"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "hdr"] }
+manifold3d = { version = "0.5.1", default-features = false }
+oidn = "2.5.1"
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+smallvec = { version = "1.16.6", features = ["union", "const_generics"] }
+three-d = { version = "0.19.0", features = ["window"] }

@@ -1,0 +1,81 @@
+# rays
+
+A POV-Ray-inspired scene description language (`.ray`) plus a CPU path
+tracer, in Rust. Designed so that AI can write scenes, render them, look at
+the result and iterate.
+
+## Layout
+
+- `src/lang/` — language: `lexer` → `parser` (AST in `ast`) → `eval` (variables,
+  loops, functions → plain blocks) → `lower` (validates blocks → scene IR).
+  `prelude.ray` defines the material presets.
+- `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
+  backends/exporters consume this, never the AST.
+- `src/render/` — path tracer. `geometry.rs` does exact ray–solid
+  intersection returning *segments*, so CSG is set operations on segment
+  lists (POV-Ray's approach). `bsdf.rs` material model, `lights.rs` NEE,
+  `world.rs` BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
+- `src/render/denoise.rs` — OIDN denoising with prefiltered albedo/normal
+  guides; `radiance()` records the guides (through mirrors and clear glass).
+- `scripts/fetch-oidn.sh` + `.cargo/config.toml` (`OIDN_DIR`) + `build.rs`
+  (rpath) — OIDN comes from Intel's official release, checksum-pinned. The
+  `oidn` crate's `bundled` feature is broken in 2.5.1 (missing hash files).
+- `src/mesh.rs` — scene → triangle meshes via Manifold (`manifold3d`);
+  per-triangle materials come from Manifold's original-ID tracking.
+- `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,
+  reload on save, `--screenshot` for headless-ish checks. Approximate on
+  purpose: metals are flattened (no environment map), glass is just
+  transparent, planes are 100 m squares.
+- `docs/language.md` — the language reference. **Keep it in sync** with
+  `lower.rs` when adding properties or blocks.
+- `examples/` — scenes.
+
+## Writing and checking scenes
+
+Read `docs/language.md` first. Then:
+
+```
+just setup                # once: fetch Open Image Denoise into third_party/
+just check scene.ray      # fast validation
+just snapshot scene.ray   # rasterized preview → scene.view.png (~1 s): check shapes/layout
+just view scene.ray       # interactive window for the human; reloads on save
+just preview scene.ray    # quick look (half size, 16 spp)
+just render scene.ray     # full quality → scene.png
+just test                 # unit tests
+```
+
+Recipes accept a path or a bare example name (`just render studio`) and
+pass extra flags through to `rays` (`just render studio -s 512`). Run
+`just` to list them all.
+
+Use `just snapshot` to check that the modeling is right (it is fast and
+shows shapes plainly), then render, look at the PNG, and fix composition,
+lighting and materials before calling a scene done.
+
+## Conventions
+
+- Meters, right-handed, +Y up. Colors in the language are sRGB; the IR
+  stores linear. Light units follow Cycles.
+- Error messages must point at the source location and, where possible,
+  suggest the fix ("did you mean ..."); they are the main feedback channel
+  for AI authors.
+
+## Reference sources (cloned locally, read-only)
+
+- `~/cycles` (Apache-2.0) — BSDFs, sampling, light conventions; code may be
+  ported with attribution.
+- `~/OpenUSD` (Apache-2.0 variant) — scene graph ideas, possible `.usda` export.
+- `~/truck` (Apache-2.0) — NURBS / B-rep kernel for the NURBS phase; usable as a dependency or ported with attribution.
+- `~/povray` (AGPL), `~/sculta` (GPL), `~/openscad` (GPL) — design
+  reference only; do not copy code.
+
+## Roadmap
+
+1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
+2. Metaballs / implicit surfaces (ray-traced directly; root finding as for the torus).
+3. Poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
+4. Spline patches and NURBS (truck), with high-level builders (loft, revolve, sweep).
+5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
+
+Mixed-representation CSG: exact ray-CSG where every shape can report
+inside-segments; otherwise convert to watertight meshes.

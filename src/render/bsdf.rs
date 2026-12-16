@@ -1,0 +1,220 @@
+//! A compact principled-style BSDF: Lambert diffuse + GGX specular
+//! (dielectric or metal) + smooth/rough dielectric transmission.
+//!
+//! Directions are world space. `wo` points away from the surface toward the
+//! viewer; `wi` points away from the surface toward the light.
+
+use glam::DVec3;
+use std::f64::consts::PI;
+
+use super::sampling::{cosine_hemisphere, luminance, to_world, Rng};
+use crate::scene::{ColorSource, Material};
+
+pub struct Bsdf {
+    /// Shading normal, on the same side as `wo`.
+    n: DVec3,
+    albedo: DVec3,
+    metallic: f64,
+    alpha: f64,
+    transmission: f64,
+    /// Relative IOR across the surface along the transmitted direction (n2/n1).
+    eta: f64,
+    /// Lobe selection probabilities.
+    p_trans: f64,
+    p_spec: f64,
+}
+
+pub struct Sample {
+    pub wi: DVec3,
+    /// f · cos / pdf
+    pub weight: DVec3,
+    pub pdf: f64,
+    /// Sampled from a lobe that light sampling cannot reach (mirror/glass);
+    /// the next emitter hit gets full weight, no MIS.
+    pub delta: bool,
+}
+
+const DELTA_ALPHA: f64 = 1e-3;
+
+pub fn base_color(m: &Material, p: DVec3) -> DVec3 {
+    match &m.color {
+        ColorSource::Solid { color } => *color,
+        ColorSource::Checker { a, b, size } => {
+            let q = (p / *size).floor();
+            if (q.x + q.y + q.z).rem_euclid(2.0) < 0.5 {
+                *a
+            } else {
+                *b
+            }
+        }
+    }
+}
+
+fn schlick(f0: DVec3, cos: f64) -> DVec3 {
+    let m = (1.0 - cos).clamp(0.0, 1.0);
+    let m5 = m * m * m * m * m;
+    f0 + (DVec3::ONE - f0) * m5
+}
+
+/// Exact Fresnel reflectance for a dielectric; `eta` = n2/n1.
+fn fresnel_dielectric(cos_i: f64, eta: f64) -> f64 {
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    let rp = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+fn ggx_d(n_h: f64, a2: f64) -> f64 {
+    let d = n_h * n_h * (a2 - 1.0) + 1.0;
+    a2 / (PI * d * d)
+}
+
+fn ggx_g1(n_v: f64, a2: f64) -> f64 {
+    2.0 * n_v / (n_v + (a2 + (1.0 - a2) * n_v * n_v).sqrt())
+}
+
+/// Sample a GGX microfacet normal around `n` with pdf D(h)·(n·h).
+fn sample_ggx(n: DVec3, alpha: f64, u: (f64, f64)) -> DVec3 {
+    let a2 = alpha * alpha;
+    let cos2 = (1.0 - u.0) / (1.0 + (a2 - 1.0) * u.0);
+    let cos_t = cos2.sqrt();
+    let sin_t = (1.0 - cos2).max(0.0).sqrt();
+    let phi = 2.0 * PI * u.1;
+    to_world(DVec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t), n)
+}
+
+fn reflect(v: DVec3, n: DVec3) -> DVec3 {
+    2.0 * v.dot(n) * n - v
+}
+
+impl Bsdf {
+    /// `ng` is the solid's outward normal; `wo` the direction to the viewer.
+    pub fn new(m: &Material, p: DVec3, ng: DVec3, wo: DVec3) -> Bsdf {
+        let front = ng.dot(wo) >= 0.0;
+        let n = if front { ng } else { -ng };
+        let albedo = base_color(m, p);
+        let alpha = (m.roughness * m.roughness).max(1e-4);
+        let p_trans = (1.0 - m.metallic) * m.transmission;
+        let n_v = n.dot(wo).max(1e-6);
+        let spec_f = schlick(DVec3::splat(0.04).lerp(albedo, m.metallic), n_v);
+        let w_spec = luminance(spec_f).max(0.15);
+        let w_diff = (1.0 - m.metallic) * (1.0 - m.transmission) * luminance(albedo);
+        let p_spec = if w_spec + w_diff > 0.0 { w_spec / (w_spec + w_diff) } else { 1.0 };
+        Bsdf {
+            n,
+            albedo,
+            metallic: m.metallic,
+            alpha,
+            transmission: m.transmission,
+            eta: if front { m.ior } else { 1.0 / m.ior },
+            p_trans,
+            p_spec,
+        }
+    }
+
+    pub fn normal(&self) -> DVec3 {
+        self.n
+    }
+
+    /// Whether any part of this BSDF can be usefully light-sampled.
+    pub fn has_smooth_lobes(&self) -> bool {
+        self.p_trans < 1.0
+    }
+
+    fn spec_is_delta(&self) -> bool {
+        self.alpha < DELTA_ALPHA
+    }
+
+    /// Evaluate the non-delta lobes: returns (f · cos, pdf).
+    pub fn eval(&self, wo: DVec3, wi: DVec3) -> (DVec3, f64) {
+        let n_v = self.n.dot(wo);
+        let n_l = self.n.dot(wi);
+        if n_l <= 0.0 || n_v <= 0.0 {
+            return (DVec3::ZERO, 0.0);
+        }
+        let p_opaque = 1.0 - self.p_trans;
+        let w_opaque = 1.0 - (1.0 - self.metallic) * self.transmission;
+        let w_diff = (1.0 - self.metallic) * (1.0 - self.transmission);
+
+        let mut f = DVec3::ZERO;
+        let mut pdf = 0.0;
+
+        // diffuse, reduced by the energy the specular coat reflects
+        let fd = schlick(DVec3::splat(0.04), n_v).x;
+        f += self.albedo * (w_diff * (1.0 - fd) / PI * n_l);
+        pdf += p_opaque * (1.0 - self.p_spec) * n_l / PI;
+
+        if !self.spec_is_delta() {
+            let h = (wo + wi).normalize();
+            let n_h = self.n.dot(h).max(0.0);
+            let v_h = wo.dot(h).max(1e-9);
+            let a2 = self.alpha * self.alpha;
+            let d = ggx_d(n_h, a2);
+            let g = ggx_g1(n_v, a2) * ggx_g1(n_l, a2);
+            let fr = schlick(DVec3::splat(0.04).lerp(self.albedo, self.metallic), v_h);
+            f += fr * (w_opaque * d * g / (4.0 * n_v));
+            pdf += p_opaque * self.p_spec * d * n_h / (4.0 * v_h);
+        }
+        (f, pdf)
+    }
+
+    pub fn sample(&self, wo: DVec3, rng: &mut Rng) -> Option<Sample> {
+        let u = rng.f();
+        if u < self.p_trans {
+            return self.sample_dielectric(wo, rng);
+        }
+        let p_opaque = 1.0 - self.p_trans;
+        let w_opaque = 1.0 - (1.0 - self.metallic) * self.transmission;
+        let u = (u - self.p_trans) / p_opaque;
+        let wi = if u < self.p_spec {
+            let h = sample_ggx(self.n, self.alpha.max(1e-6), rng.f2());
+            let wi = reflect(wo, h);
+            if self.spec_is_delta() {
+                let n_l = self.n.dot(wi);
+                if n_l <= 0.0 {
+                    return None;
+                }
+                let fr = schlick(DVec3::splat(0.04).lerp(self.albedo, self.metallic), wo.dot(self.n).max(0.0));
+                return Some(Sample { wi, weight: fr * (w_opaque / (p_opaque * self.p_spec)), pdf: 0.0, delta: true });
+            }
+            wi
+        } else {
+            to_world(cosine_hemisphere(rng.f2()), self.n)
+        };
+        let (f, pdf) = self.eval(wo, wi);
+        if pdf <= 0.0 {
+            return None;
+        }
+        Some(Sample { wi, weight: f / pdf, pdf, delta: false })
+    }
+
+    /// Glass: Fresnel-weighted choice of reflection or refraction about a
+    /// (possibly rough) microfacet normal. Treated as a delta lobe.
+    fn sample_dielectric(&self, wo: DVec3, rng: &mut Rng) -> Option<Sample> {
+        let h = if self.alpha < DELTA_ALPHA { self.n } else { sample_ggx(self.n, self.alpha, rng.f2()) };
+        let cos_i = wo.dot(h);
+        if cos_i <= 0.0 {
+            return None;
+        }
+        let fr = fresnel_dielectric(cos_i, self.eta);
+        let a2 = self.alpha * self.alpha;
+        let (wi, tint) = if rng.f() < fr {
+            (reflect(wo, h), DVec3::ONE)
+        } else {
+            let sin2_t = (1.0 - cos_i * cos_i) / (self.eta * self.eta);
+            let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+            (-wo / self.eta + (cos_i / self.eta - cos_t) * h, self.albedo)
+        };
+        let mut weight = tint;
+        if self.alpha >= DELTA_ALPHA {
+            // microfacet shadowing for the sampled direction
+            let n_l = self.n.dot(wi).abs();
+            weight *= ggx_g1(n_l.max(1e-6), a2);
+        }
+        Some(Sample { wi: wi.normalize(), weight, pdf: 0.0, delta: true })
+    }
+}

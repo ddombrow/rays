@@ -1,0 +1,222 @@
+# The .ray scene language
+
+A `.ray` file describes a scene: shapes, materials, lights, a camera.
+`rays render scene.ray` turns it into a PNG.
+
+```
+settings { width 800  height 450  samples 128 }
+camera   { position <0, 2, 6>  look_at <0, 0.5, 0>  fov 35 }
+sun      { elevation 40  azimuth -35 }
+
+plane  { material { color checker(#ddd, #888, 0.5) } }
+sphere { center <0, 0.7, 0>  radius 0.7  material glass }
+```
+
+## Conventions
+
+- **Units are meters.** A person is ~1.7 tall; a table top is ~0.75 high.
+- **Right-handed, +Y up.** Ground is the plane y = 0. With the default camera,
+  +X is right and +Z points toward the viewer.
+- **Angles are degrees** in `rotate`, `fov`, sun `elevation`/`azimuth`/`angle`.
+  The math functions `sin`, `cos`, ... use **radians** (`pi` is defined; use
+  `radians(deg)` to convert).
+- **Colors are sRGB in 0..1**, like a color picker: `#ff8800`, `#f80`,
+  `rgb(1, 0.5, 0)`, `hsv(0.08, 1, 1)` or `<1, 0.5, 0>`.
+
+## Syntax
+
+Everything is a **block** — `kind { ... }` — holding **properties** — `key value`.
+Properties are separated by whitespace; no `=`, `:` or `;`.
+
+```
+sphere { center <0, 1, 0>  radius 0.5  material gold }
+```
+
+Values: numbers (`1`, `-0.5`, `1e-3`), vectors `<x, y, z>`, colors, strings
+`"file.hdr"`, lists `[1, 2, 3]`, booleans `true`/`false`, and blocks.
+
+Comments: `// line` and `/* block */`.
+
+### Variables and reuse
+
+```
+let r = 0.4
+let red = material { color #c03020  roughness 0.3 }
+let ball = sphere { radius r  material red }
+
+ball { translate <-1, r, 0> }          // place a copy
+ball { translate <1, r, 0>  material gold }   // copy and override
+```
+
+Writing `name { ... }` where `name` holds a block makes a copy of that block
+with the new properties appended. Later properties override earlier ones;
+transforms accumulate. A bare `name {}` places an unmodified copy.
+
+A block stored in a variable is **not** in the scene until placed.
+
+### Expressions
+
+`+ - * / %` work on numbers and vectors (component-wise; a number with a
+vector applies to each component). Comparisons `< > <= >= == !=`, logic
+`&& || !`. Access components with `.x .y .z` (or `.r .g .b`) or `v[0]`.
+
+Inside `<x, y, z>`, wrap comparisons in parentheses (`>` closes the vector).
+
+### Loops, conditionals, functions
+
+```
+for i in 0..10 { sphere { center <i * 0.5, 0.2, 0>  radius 0.2 } }   // 0..9
+for c in [#f00, #0f0, #00f] { ... }
+
+if i % 2 == 0 { ... } else { ... }
+
+fn post(x, h) = cylinder { from <x, 0, 0>  to <x, h, 0>  radius 0.05 }
+post(1, 2)                      // a call on its own line places the result
+union { for i in 0..5 { post(i, 1 + i * 0.3) } }
+```
+
+A function body is one expression (often a block). A call used as a
+statement places its result, which must be a block or a list of blocks.
+Write calls without a space: `post(1, 2)`. With a space, `radius (a + b) / 2`
+is a property whose value starts with parentheses.
+
+### Built-in functions
+
+| function | meaning |
+|---|---|
+| `sin cos tan asin acos atan atan2(y, x)` | trig, radians |
+| `sqrt abs floor ceil round exp ln pow(x, y)` | math (also per-component on vectors) |
+| `min(a, b, ...) max(...) clamp(x, lo, hi)` | |
+| `mix(a, b, t)` | linear interpolation of numbers or vectors |
+| `smoothstep(e0, e1, x)` | |
+| `radians(deg) degrees(rad)` | |
+| `length(v) normalize(v) dot(a, b) cross(a, b)` | vector math |
+| `vec(x, y, z) rgb(r, g, b)` | build a vector / color |
+| `hsv(h, s, v)` | color from hue (0..1, wraps), saturation, value |
+| `rand(seed)`, `rand(seed, salt)` | deterministic pseudo-random number in [0, 1) |
+| `len(list)` | |
+| `checker(a, b, size)` | checker pattern for a material `color` |
+
+## Scene blocks
+
+### `settings`
+
+| property | default | |
+|---|---|---|
+| `width`, `height` | 640, 480 | pixels |
+| `samples` | 64 | max samples per pixel; more = less noise, slower |
+| `denoise` | true | clean up remaining noise with an AI denoiser (Open Image Denoise). Makes even 16–32 samples look clean; turn off to see raw noise |
+| `noise_threshold` | 0.004 | adaptive sampling: a pixel stops early once its noise is below this (in display units, 0..1). Lower = cleaner and slower; 0 = always take all `samples` |
+| `bounces` | 8 | max path length |
+| `exposure` | 0 | in stops; +1 is twice as bright |
+| `clamp` | 10 | caps indirect light per sample to reduce fireflies; 0 = off |
+| `seed` | 0 | noise pattern |
+
+### `camera`
+
+| property | default | |
+|---|---|---|
+| `position` | <0, 1.5, 5> | |
+| `look_at` | <0, 0.5, 0> | |
+| `up` | <0, 1, 0> | |
+| `fov` | 40 | **vertical** field of view, degrees |
+| `aperture` | 0 | lens radius in meters for depth of field (try 0.02–0.1) |
+| `focus_distance` | distance to `look_at` | |
+
+### `sky`
+
+One of:
+- `sky { zenith #... horizon #... ground #... }` — gradient (the default sky)
+- `sky { color #... }` — uniform; `sky { color #000 }` for a black void
+- `sky { hdri "file.hdr" rotation 0 }` — equirectangular HDR image (path relative to the scene file)
+
+All accept `strength` (default 1), a brightness multiplier.
+
+### Lights
+
+The sky lights the scene too; add lights for direct light and shadows.
+Power units match Blender/Cycles.
+
+```
+sun          { elevation 40  azimuth 30  strength 3  angle 0.5  color #fff }
+point_light  { position <2, 3, 1>  power 1000  color #fff }
+sphere_light { center <2, 3, 1>  radius 0.25  power 1000  color #fff }
+```
+
+- `sun`: infinitely far. `elevation` above the horizon and `azimuth`
+  (0 = light comes from +Z, the viewer's side; 90 = from +X) — or
+  `direction <x, y, z>` pointing from the scene *toward* the sun. `strength`
+  is irradiance in W/m² (3–5 ≈ daylight). `angle` is the sun's apparent
+  diameter in degrees: bigger = softer shadows.
+- `point_light`: `power` in watts; a few hundred to a few thousand at 2–5 m.
+- `sphere_light`: a visible glowing ball; gives soft shadows and nice
+  highlights. Prefer it to `point_light`.
+
+## Geometry
+
+All shapes accept `material`, and the transforms `translate <v>`,
+`rotate <x°, y°, z°>` and `scale <v>` (or `scale s`). Transforms apply **in
+the order written**, after the shape is built, around the world origin. So
+to spin something in place, rotate before translating. `rotate` applies X,
+then Y, then Z.
+
+| shape | properties (defaults) |
+|---|---|
+| `sphere` | `center` (0), `radius` (1) |
+| `box` | `min` + `max`, **or** `center` (0) + `size` (1; number or vector) |
+| `cylinder` | `from` (<0,0,0>), `to` (<0,1,0>), `radius` (0.5); capped |
+| `cone` | `from`, `to`, `radius` (0.5, at `from`), `top_radius` (0, at `to`) |
+| `torus` | `center` (0), `major` (1, ring radius), `minor` (0.25, tube radius), `normal` (<0,1,0>, ring axis) |
+| `plane` | `normal` (<0,1,0>), `offset` (0): the infinite solid below the surface `dot(p, normal) = offset` |
+
+Shapes are exact solids, not meshes: spheres are perfectly round at any zoom.
+
+### CSG
+
+```
+union        { a b c ... }   // everything
+intersection { a b c ... }   // only where all overlap
+difference   { a b c ... }   // a, minus b, minus c ...
+```
+
+CSG blocks take `material` and transforms like any shape; they apply to
+all children. A child's own `material` wins over its parent's. CSG blocks
+nest freely. A `plane` is a solid half-space, so `intersection { sphere {}
+plane {} }` is a hemisphere.
+
+Faces where a cut is made take the material of the shape that made the cut.
+
+## Materials
+
+```
+material { color #c03020  roughness 0.3 }
+material gold
+material gold { roughness 0.4 }            // a preset, modified
+```
+
+| property | default | |
+|---|---|---|
+| `color` | 0.8 gray | base color, or `checker(a, b, size)` |
+| `roughness` | 0.5 | 0 = mirror-smooth, 1 = fully matte |
+| `metallic` | 0 | 1 = metal (`color` tints reflections) |
+| `transmission` | 0 | 1 = glass-like (`color` tints transmitted light) |
+| `ior` | 1.5 | index of refraction for transmission (water 1.33, diamond 2.42) |
+| `emission` | black | glow color |
+| `emission_strength` | 1 | glow brightness (try 2–20) |
+
+Presets: `white matte plastic rubber chrome mirror steel silver gold
+copper brass glass water diamond`.
+
+## Tips for good images
+
+- Put something under objects (`plane {}`) and give the scene a light
+  (`sun` or `sphere_light`); the sky alone gives flat lighting.
+- Rest objects on the floor: a sphere of radius r sits at `y = r`.
+- `rays view scene.ray` opens a live 3D preview (drag to orbit, scroll to
+  zoom) that updates every time the file is saved. Press C to print the
+  current view as a `camera { ... }` block to paste into the scene.
+- `rays render scene.ray --preview` gives a quick low-quality real render.
+- With the denoiser (on by default), 32–64 `samples` is usually plenty;
+  16 is fine for drafts. If the image looks blotchy or smeared rather than
+  grainy, raise `samples`. `--no-denoise` shows the raw render.
+- Too dark/bright: change light `power`/`strength` or `settings { exposure 1 }`.

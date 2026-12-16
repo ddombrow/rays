@@ -1,0 +1,18 @@
+// Built-in material presets. Every scene can use these by name, and
+// extend them:  material gold { roughness 0.3 }
+// Colors are sRGB, like a color picker.
+
+let white   = material { color #f2f2f2  roughness 0.5 }
+let matte   = material { color #cccccc  roughness 1 }
+let plastic = material { color #e8e8e8  roughness 0.2 }
+let rubber  = material { color #222222  roughness 0.8 }
+let chrome  = material { color #c4c5c5  metallic 1  roughness 0.05 }
+let mirror  = material { color #fafafa  metallic 1  roughness 0 }
+let steel   = material { color #a8a9aa  metallic 1  roughness 0.3 }
+let silver  = material { color #f8f6f0  metallic 1  roughness 0.1 }
+let gold    = material { color #ffcf6b  metallic 1  roughness 0.15 }
+let copper  = material { color #f8b49b  metallic 1  roughness 0.2 }
+let brass   = material { color #e8c57e  metallic 1  roughness 0.25 }
+let glass   = material { color #ffffff  transmission 1  ior 1.5   roughness 0 }
+let water   = material { color #ffffff  transmission 1  ior 1.333 roughness 0 }
+let diamond = material { color #ffffff  transmission 1  ior 2.42  roughness 0 }

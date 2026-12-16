@@ -1,0 +1,43 @@
+// A tour of phase 1: primitives, CSG, materials, loops, functions.
+
+settings { width 800  height 450  samples 128 }
+
+camera {
+  position <0, 2.2, 6.5>
+  look_at  <0, 0.7, 0>
+  fov 35
+}
+
+sky { zenith #4a6fa5  horizon #dfe8f2  ground #3a3530 }
+sun { elevation 40  azimuth -35  strength 3  angle 2 }
+
+// floor
+plane { material { color checker(#d8d8d8, #8a8a8a, 0.5)  roughness 0.6 } }
+
+// CSG: a rounded cube with holes drilled through it
+let hole = cylinder { from <0, -2, 0>  to <0, 2, 0>  radius 0.32 }
+difference {
+  intersection {
+    box { size 1.2 }
+    sphere { radius 0.82 }
+  }
+  hole { }
+  hole { rotate <90, 0, 0> }
+  hole { rotate <0, 0, 90> }
+  material { color #c8402a  roughness 0.35 }
+  rotate <0, 30, 0>
+  translate <-1.9, 0.6, 0>
+}
+
+// glass and metal
+sphere { center <0, 0.7, 0>  radius 0.7  material glass }
+torus  { center <1.9, 0.18, 0.2>  major 0.6  minor 0.18  material gold }
+cone   { from <1.9, 0, 0.2>  to <1.9, 1.3, 0.2>  radius 0.3  material chrome }
+
+// a ring of small spheres, colored by a function
+fn bead(i, n) = sphere {
+  center <cos(2 * pi * i / n) * 2.6, 0.15, sin(2 * pi * i / n) * 2.6 - 0.8>
+  radius 0.15
+  material plastic { color hsv(i / n, 0.7, 0.95) }
+}
+for i in 0..24 { if i % 2 == 0 { bead(i, 24) } }

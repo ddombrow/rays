@@ -1,0 +1,173 @@
+//! Turns the scene IR into triangle meshes (via Manifold for CSG), for the
+//! interactive viewer and, later, mesh export. The path tracer never uses
+//! this: it intersects the exact shapes.
+
+use glam::{DMat4, DVec3};
+use manifold3d::{CrossSection, Manifold};
+
+use crate::scene::{CsgOp, Node, Scene, Shape};
+
+/// Triangles of one object that share a material.
+pub struct MeshPart {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    pub material: usize,
+    /// Index of the top-level object this came from.
+    pub object: usize,
+}
+
+pub struct Detail {
+    /// Segments around a full circle.
+    pub segments: i32,
+    /// Half-size of the square that stands in for an infinite plane.
+    pub plane_extent: f64,
+}
+
+impl Default for Detail {
+    fn default() -> Self {
+        Detail { segments: 64, plane_extent: 50.0 }
+    }
+}
+
+/// Edges sharper than this (degrees) get split normals.
+const SHARP_ANGLE: f64 = 50.0;
+
+/// Manifold's 4x3 column-major affine layout.
+fn affine(m: &DMat4) -> [f64; 12] {
+    let c = m.to_cols_array();
+    [c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10], c[12], c[13], c[14]]
+}
+
+/// Manifold builds round things around +Z; our canonical shapes use +Y.
+fn z_to_y(m: Manifold) -> Manifold {
+    m.rotate(-90.0, 0.0, 0.0)
+}
+
+struct Mesher<'a> {
+    detail: &'a Detail,
+    /// Manifold original ID → material index.
+    id_material: Vec<(u32, usize)>,
+}
+
+impl Mesher<'_> {
+    fn primitive(&self, shape: Shape) -> Manifold {
+        let s = self.detail.segments;
+        match shape {
+            Shape::Sphere => Manifold::sphere(1.0, s),
+            Shape::Cube => Manifold::cube(2.0, 2.0, 2.0, true),
+            Shape::Cylinder => z_to_y(Manifold::cylinder(1.0, 1.0, 1.0, s, false)),
+            Shape::Cone { top } => z_to_y(Manifold::cylinder(1.0, 1.0, top, s, false)),
+            Shape::Torus { minor } => {
+                let ring = CrossSection::circle(minor, (s / 2).max(8)).translate(1.0, 0.0);
+                z_to_y(Manifold::revolve(&ring, s, 360.0))
+            }
+            Shape::Plane => {
+                let e = self.detail.plane_extent;
+                Manifold::cube(2.0 * e, e, 2.0 * e, true).translate(0.0, -e / 2.0, 0.0)
+            }
+        }
+    }
+
+    fn node(&mut self, node: &Node) -> Manifold {
+        match node {
+            Node::Primitive { shape, transform, material, .. } => {
+                let m = self.primitive(*shape).transform(&affine(transform));
+                let id = self.id_material.len() as i32 + 1;
+                self.id_material.push((id as u32, *material));
+                m.as_original(id)
+            }
+            Node::Csg { op, children } => {
+                let kids: Vec<Manifold> = children.iter().map(|c| self.node(c)).collect();
+                match op {
+                    CsgOp::Union => Manifold::batch_union(&kids),
+                    CsgOp::Difference => Manifold::batch_difference(&kids),
+                    CsgOp::Intersection => kids[1..].iter().fold(kids[0].clone(), |acc, k| acc.intersection(k)),
+                }
+            }
+        }
+    }
+}
+
+/// Mesh every object in the scene: one part per (object, material).
+pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
+    let mut parts: Vec<MeshPart> = Vec::new();
+    for (oi, obj) in scene.objects.iter().enumerate() {
+        let first = parts.len();
+        let mut mesher = Mesher { detail, id_material: Vec::new() };
+        let solid = mesher.node(obj);
+        if solid.is_empty() {
+            continue;
+        }
+        // positions + normals (props 3..6)
+        let gl = solid.calculate_normals(SHARP_ANGLE).to_meshgl();
+        let props = gl.vert_properties();
+        let np = gl.num_prop();
+        let tris = gl.tri_verts();
+        let run_index = gl.run_index();
+        let run_ids = gl.run_original_id();
+
+        for (run, &orig) in run_ids.iter().enumerate() {
+            let material = mesher
+                .id_material
+                .iter()
+                .find(|(id, _)| *id == orig)
+                .map(|(_, m)| *m)
+                .unwrap_or(0);
+            let (t0, t1) = (run_index[run] as usize, run_index[run + 1] as usize);
+            let part = match parts[first..].iter().position(|p| p.material == material) {
+                Some(i) => &mut parts[first + i],
+                None => {
+                    parts.push(MeshPart { positions: vec![], normals: vec![], indices: vec![], material, object: oi });
+                    parts.last_mut().unwrap()
+                }
+            };
+            // Copy the run's vertices, remapping indices locally.
+            let mut remap = std::collections::HashMap::new();
+            for &v in &tris[t0..t1] {
+                let next = part.positions.len() as u32;
+                let idx = *remap.entry(v).or_insert_with(|| {
+                    let p = &props[v as usize * np..v as usize * np + np];
+                    part.positions.push([p[0], p[1], p[2]]);
+                    let n = if np >= 6 { DVec3::new(p[3] as f64, p[4] as f64, p[5] as f64) } else { DVec3::ZERO };
+                    let n = n.normalize_or_zero();
+                    part.normals.push([n.x as f32, n.y as f32, n.z as f32]);
+                    next
+                });
+                part.indices.push(idx);
+            }
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drilled_cube_has_triangles_and_materials() {
+        let src = r#"
+            difference {
+              box { size 2  material { color #ff0000 } }
+              cylinder { from <0,-2,0> to <0,2,0> radius 0.5  material { color #00ff00 } }
+            }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let parts = mesh_scene(&scene, &Detail::default());
+        // the box's outside and the hole's wall keep their own materials
+        assert_eq!(parts.len(), 2, "one part per material");
+        for p in &parts {
+            assert!(!p.indices.is_empty());
+            assert_eq!(p.indices.len() % 3, 0);
+            assert_eq!(p.positions.len(), p.normals.len());
+        }
+        // the hole wall is inside the cube's footprint
+        let red = scene.materials.iter().position(|m| matches!(m.color, crate::scene::ColorSource::Solid { color } if color.x > 0.9 && color.y < 0.1)).unwrap();
+        let wall = parts.iter().find(|p| p.material != red).unwrap();
+        for p in &wall.positions {
+            let r = (p[0] * p[0] + p[2] * p[2]).sqrt();
+            assert!((r - 0.5).abs() < 0.01, "hole wall vertex at radius {r}");
+        }
+    }
+}

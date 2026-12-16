@@ -1,0 +1,591 @@
+//! Evaluates the syntax tree into a tree of plain values: blocks of
+//! `key value` items. Variables, loops, functions and arithmetic are fully
+//! resolved here; `lower.rs` then turns blocks into the scene IR.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use glam::DVec3;
+
+use super::ast::*;
+use super::error::{suggest, Error, Span};
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Num(f64),
+    Bool(bool),
+    Str(Rc<str>),
+    Vec(DVec3),
+    List(Rc<Vec<Value>>),
+    Block(Rc<Block>),
+    Func(Rc<Func>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub kind: String,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub key: String,
+    pub value: Value,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Func {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub env: Env,
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Num(_) => "number",
+            Value::Bool(_) => "bool",
+            Value::Str(_) => "string",
+            Value::Vec(_) => "vector",
+            Value::List(_) => "list",
+            Value::Block(_) => "block",
+            Value::Func(_) => "function",
+        }
+    }
+}
+
+/// Every block kind the language knows. Lowering validates their contents.
+pub const BLOCK_KINDS: &[&str] = &[
+    "camera", "sky", "settings", "point_light", "sun", "sphere_light", "material", "sphere", "box",
+    "cylinder", "cone", "plane", "torus", "union", "intersection", "difference", "checker",
+];
+
+const BUILTIN_FUNCS: &[&str] = &[
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
+    "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
+    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker",
+];
+
+/// Lexically scoped variables. Cheap to clone (scopes are shared).
+#[derive(Debug, Clone, Default)]
+pub struct Env {
+    scopes: Vec<Rc<HashMap<String, Value>>>,
+    local: HashMap<String, Value>,
+}
+
+impl Env {
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.local
+            .get(name)
+            .or_else(|| self.scopes.iter().rev().find_map(|s| s.get(name)))
+    }
+    fn set(&mut self, name: String, v: Value) {
+        self.local.insert(name, v);
+    }
+    fn child(&self) -> Env {
+        let mut scopes = self.scopes.clone();
+        if !self.local.is_empty() {
+            scopes.push(Rc::new(self.local.clone()));
+        }
+        Env { scopes, local: HashMap::new() }
+    }
+    fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.local.keys().cloned().collect();
+        for s in &self.scopes {
+            v.extend(s.keys().cloned());
+        }
+        v
+    }
+}
+
+pub struct Evaluator {
+    depth: usize,
+}
+
+/// Evaluate a whole file into the top-level `scene` block.
+pub fn eval_program(stmts: &[Stmt], prelude: Env) -> Result<Block, Error> {
+    let mut ev = Evaluator { depth: 0 };
+    let mut env = prelude.child();
+    let mut items = Vec::new();
+    ev.body(stmts, &mut env, &mut items)?;
+    Ok(Block { kind: "scene".into(), items, span: Span { line: 1, col: 1 } })
+}
+
+/// The built-in environment: constants and material presets, themselves
+/// written in the language.
+pub fn prelude() -> Env {
+    let src = include_str!("prelude.ray");
+    let toks = super::lexer::lex(src).expect("prelude lexes");
+    let stmts = super::parser::parse(toks).expect("prelude parses");
+    let mut env = Env::default();
+    env.set("pi".into(), Value::Num(std::f64::consts::PI));
+    env.set("true".into(), Value::Bool(true));
+    env.set("false".into(), Value::Bool(false));
+    let mut ev = Evaluator { depth: 0 };
+    let mut items = Vec::new();
+    ev.body(&stmts, &mut env, &mut items).expect("prelude evaluates");
+    env
+}
+
+fn num(v: &Value, span: Span, what: &str) -> Result<f64, Error> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        other => Err(Error::new(span, format!("{what} must be a number, got a {}", other.type_name()))),
+    }
+}
+
+fn vec3(v: &Value, span: Span, what: &str) -> Result<DVec3, Error> {
+    match v {
+        Value::Vec(v) => Ok(*v),
+        Value::Num(n) => Ok(DVec3::splat(*n)),
+        other => Err(Error::new(span, format!("{what} must be a vector <x, y, z>, got a {}", other.type_name()))),
+    }
+}
+
+impl Evaluator {
+    fn body(&mut self, stmts: &[Stmt], env: &mut Env, out: &mut Vec<Item>) -> Result<(), Error> {
+        for s in stmts {
+            self.stmt(s, env, out)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt, env: &mut Env, out: &mut Vec<Item>) -> Result<(), Error> {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                let v = self.expr(value, env)?;
+                env.set(name.clone(), v);
+            }
+            Stmt::Fn { name, params, body, .. } => {
+                // `call` re-binds the function's own name, so recursion works.
+                let f = Rc::new(Func {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: body.clone(),
+                    env: env.child(),
+                });
+                env.set(name.clone(), Value::Func(f));
+            }
+            Stmt::For { var, iter, body, span } => {
+                let values: Vec<Value> = match iter {
+                    ForIter::Range(a, b) => {
+                        let a = num(&self.expr(a, env)?, *span, "range start")?;
+                        let b = num(&self.expr(b, env)?, *span, "range end")?;
+                        let (a, b) = (a.round() as i64, b.round() as i64);
+                        if b - a > 1_000_000 {
+                            return Err(Error::new(*span, "loop has more than a million iterations"));
+                        }
+                        (a..b).map(|i| Value::Num(i as f64)).collect()
+                    }
+                    ForIter::Each(e) => match self.expr(e, env)? {
+                        Value::List(l) => l.as_ref().clone(),
+                        other => {
+                            return Err(Error::new(e.span, format!("can only loop over a list or a range `a..b`, got a {}", other.type_name())))
+                        }
+                    },
+                };
+                for v in values {
+                    let mut inner = env.child();
+                    inner.set(var.clone(), v);
+                    self.body(body, &mut inner, out)?;
+                }
+            }
+            Stmt::If { cond, then, otherwise, .. } => {
+                let c = self.truthy(cond, env)?;
+                let mut inner = env.child();
+                self.body(if c { then } else { otherwise }, &mut inner, out)?;
+            }
+            Stmt::Prop { key, value, span } => {
+                let v = self.expr(value, env)?;
+                out.push(Item { key: key.clone(), value: v, span: *span });
+            }
+            Stmt::Emit { value, span } => {
+                let v = self.expr(value, env)?;
+                emit(v, *span, out)?;
+            }
+            Stmt::Block { name, body, span } => {
+                let b = self.block(name, body, *span, env)?;
+                out.push(Item { key: b.kind.clone(), value: Value::Block(b), span: *span });
+            }
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, name: &str, body: &[Stmt], span: Span, env: &Env) -> Result<Rc<Block>, Error> {
+        let (kind, mut items) = match env.get(name) {
+            Some(Value::Block(b)) => (b.kind.clone(), b.items.clone()),
+            Some(other) => {
+                return Err(Error::new(span, format!("`{name}` is a {}, not a block, so `{name} {{ ... }}` makes no sense", other.type_name())))
+            }
+            None if BLOCK_KINDS.contains(&name) => (name.to_string(), Vec::new()),
+            None => {
+                let names = env.names();
+                let candidates = BLOCK_KINDS.iter().copied().chain(names.iter().map(|s| s.as_str()));
+                let mut e = Error::new(span, format!("unknown block `{name}`"));
+                if let Some(s) = suggest(name, candidates) {
+                    e = e.hint(format!("did you mean `{s}`?"));
+                } else {
+                    e = e.hint(format!("block kinds are: {}", BLOCK_KINDS.join(", ")));
+                }
+                return Err(e);
+            }
+        };
+        let mut inner = env.child();
+        self.body(body, &mut inner, &mut items)?;
+        Ok(Rc::new(Block { kind, items, span }))
+    }
+
+    fn truthy(&mut self, e: &Expr, env: &Env) -> Result<bool, Error> {
+        match self.expr(e, env)? {
+            Value::Bool(b) => Ok(b),
+            Value::Num(n) => Ok(n != 0.0),
+            other => Err(Error::new(e.span, format!("condition must be a bool or number, got a {}", other.type_name()))),
+        }
+    }
+
+    pub fn expr(&mut self, e: &Expr, env: &Env) -> Result<Value, Error> {
+        let span = e.span;
+        Ok(match &e.kind {
+            ExprKind::Num(n) => Value::Num(*n),
+            ExprKind::Str(s) => Value::Str(s.as_str().into()),
+            ExprKind::Hex(c) => Value::Vec(DVec3::from_array(*c)),
+            ExprKind::Vec3(a, b, c) => Value::Vec(DVec3::new(
+                num(&self.expr(a, env)?, a.span, "vector component")?,
+                num(&self.expr(b, env)?, b.span, "vector component")?,
+                num(&self.expr(c, env)?, c.span, "vector component")?,
+            )),
+            ExprKind::List(items) => {
+                let mut v = Vec::with_capacity(items.len());
+                for i in items {
+                    v.push(self.expr(i, env)?);
+                }
+                Value::List(Rc::new(v))
+            }
+            ExprKind::Var(name) => match env.get(name) {
+                Some(v) => v.clone(),
+                None => {
+                    let mut err = Error::new(span, format!("unknown name `{name}`"));
+                    let names = env.names();
+                    if let Some(s) = suggest(name, names.iter().map(|s| s.as_str())) {
+                        err = err.hint(format!("did you mean `{s}`?"));
+                    } else if BLOCK_KINDS.contains(&name.as_str()) {
+                        err = err.hint(format!("`{name}` is a block kind; write `{name} {{ ... }}`"));
+                    }
+                    return Err(err);
+                }
+            },
+            ExprKind::Block(name, body) => Value::Block(self.block(name, body, span, env)?),
+            ExprKind::Member(base, field) => {
+                let b = self.expr(base, env)?;
+                match (&b, field.as_str()) {
+                    (Value::Vec(v), "x" | "r") => Value::Num(v.x),
+                    (Value::Vec(v), "y" | "g") => Value::Num(v.y),
+                    (Value::Vec(v), "z" | "b") => Value::Num(v.z),
+                    _ => return Err(Error::new(span, format!("a {} has no field `.{field}`", b.type_name()))),
+                }
+            }
+            ExprKind::Index(base, idx) => {
+                let b = self.expr(base, env)?;
+                let i = num(&self.expr(idx, env)?, idx.span, "index")?;
+                let i = i as i64;
+                match &b {
+                    Value::List(l) => {
+                        let n = l.len() as i64;
+                        let j = if i < 0 { n + i } else { i };
+                        l.get(j as usize).cloned().ok_or_else(|| {
+                            Error::new(span, format!("index {i} out of range for a list of length {n}"))
+                        })?
+                    }
+                    Value::Vec(v) if (0..3).contains(&i) => Value::Num(v[i as usize]),
+                    _ => return Err(Error::new(span, format!("cannot index a {} with {i}", b.type_name()))),
+                }
+            }
+            ExprKind::Unary(op, a) => {
+                let v = self.expr(a, env)?;
+                match (op, v) {
+                    (UnOp::Neg, Value::Num(n)) => Value::Num(-n),
+                    (UnOp::Neg, Value::Vec(v)) => Value::Vec(-v),
+                    (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                    (_, v) => return Err(Error::new(span, format!("cannot apply this operator to a {}", v.type_name()))),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                if *op == BinOp::And {
+                    return Ok(Value::Bool(self.truthy(a, env)? && self.truthy(b, env)?));
+                }
+                if *op == BinOp::Or {
+                    return Ok(Value::Bool(self.truthy(a, env)? || self.truthy(b, env)?));
+                }
+                let x = self.expr(a, env)?;
+                let y = self.expr(b, env)?;
+                binary(*op, x, y, span)?
+            }
+            ExprKind::Call(name, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.expr(a, env)?);
+                }
+                match env.get(name) {
+                    Some(Value::Func(f)) => {
+                        let f = f.clone();
+                        self.call(&f, vals, span)?
+                    }
+                    Some(other) => {
+                        return Err(Error::new(span, format!("`{name}` is a {}, not a function", other.type_name())))
+                    }
+                    None => builtin(name, &vals, span)?,
+                }
+            }
+        })
+    }
+
+    fn call(&mut self, f: &Func, args: Vec<Value>, span: Span) -> Result<Value, Error> {
+        if args.len() != f.params.len() {
+            return Err(Error::new(
+                span,
+                format!("`{}` takes {} argument(s) ({}), got {}", f.name, f.params.len(), f.params.join(", "), args.len()),
+            ));
+        }
+        if self.depth > 256 {
+            return Err(Error::new(span, "function calls nested too deeply (infinite recursion?)"));
+        }
+        let mut env = f.env.child();
+        // allow recursion: the function can see itself
+        env.set(
+            f.name.clone(),
+            Value::Func(Rc::new(Func {
+                name: f.name.clone(),
+                params: f.params.clone(),
+                body: f.body.clone(),
+                env: f.env.clone(),
+            })),
+        );
+        for (p, a) in f.params.iter().zip(args) {
+            env.set(p.clone(), a);
+        }
+        self.depth += 1;
+        let r = self.expr(&f.body, &env);
+        self.depth -= 1;
+        r
+    }
+}
+
+/// Place a block (or a list of blocks) into the enclosing block.
+fn emit(v: Value, span: Span, out: &mut Vec<Item>) -> Result<(), Error> {
+    match v {
+        Value::Block(b) => {
+            out.push(Item { key: b.kind.clone(), value: Value::Block(b), span });
+            Ok(())
+        }
+        Value::List(l) => {
+            for x in l.iter() {
+                emit(x.clone(), span, out)?;
+            }
+            Ok(())
+        }
+        other => Err(Error::new(span, format!("a function call used as a statement must return a block or a list of blocks, got a {}", other.type_name()))
+            .hint("to set a property from a function, write `key f(x)`")),
+    }
+}
+
+fn binary(op: BinOp, x: Value, y: Value, span: Span) -> Result<Value, Error> {
+    use Value::*;
+    let arith = |a: f64, b: f64| match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Rem => a.rem_euclid(b),
+        _ => unreachable!(),
+    };
+    let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+    Ok(match (x, y) {
+        (Num(a), Num(b)) if is_arith => Num(arith(a, b)),
+        (Num(a), Num(b)) => Bool(match op {
+            BinOp::Lt => a < b,
+            BinOp::Gt => a > b,
+            BinOp::Le => a <= b,
+            BinOp::Ge => a >= b,
+            BinOp::Eq => a == b,
+            BinOp::Ne => a != b,
+            _ => unreachable!(),
+        }),
+        (Vec(a), Vec(b)) if is_arith => Vec(DVec3::new(arith(a.x, b.x), arith(a.y, b.y), arith(a.z, b.z))),
+        (Vec(a), Num(b)) if is_arith => Vec(DVec3::new(arith(a.x, b), arith(a.y, b), arith(a.z, b))),
+        (Num(a), Vec(b)) if is_arith => Vec(DVec3::new(arith(a, b.x), arith(a, b.y), arith(a, b.z))),
+        (Vec(a), Vec(b)) if op == BinOp::Eq => Bool(a == b),
+        (Vec(a), Vec(b)) if op == BinOp::Ne => Bool(a != b),
+        (Bool(a), Bool(b)) if op == BinOp::Eq => Bool(a == b),
+        (Bool(a), Bool(b)) if op == BinOp::Ne => Bool(a != b),
+        (Str(a), Str(b)) if op == BinOp::Add => Str(format!("{a}{b}").into()),
+        (Str(a), Str(b)) if op == BinOp::Eq => Bool(a == b),
+        (List(a), List(b)) if op == BinOp::Add => {
+            let mut v = a.as_ref().clone();
+            v.extend(b.iter().cloned());
+            List(Rc::new(v))
+        }
+        (x, y) => {
+            return Err(Error::new(span, format!("cannot apply {op:?} to a {} and a {}", x.type_name(), y.type_name())))
+        }
+    })
+}
+
+/// Deterministic hash → [0, 1).
+fn hash01(a: f64, b: f64) -> f64 {
+    let mut h = a.to_bits() ^ b.to_bits().rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> DVec3 {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    DVec3::new(r, g, b) + DVec3::splat(v - c)
+}
+
+fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
+    let arity = |n: usize| -> Result<(), Error> {
+        if a.len() == n {
+            Ok(())
+        } else {
+            Err(Error::new(span, format!("`{name}` takes {n} argument(s), got {}", a.len())))
+        }
+    };
+    let n = |i: usize| num(&a[i], span, &format!("argument {} of `{name}`", i + 1));
+    let v = |i: usize| vec3(&a[i], span, &format!("argument {} of `{name}`", i + 1));
+    let f1 = |f: fn(f64) -> f64| -> Result<Value, Error> {
+        arity(1)?;
+        match &a[0] {
+            Value::Vec(x) => Ok(Value::Vec(DVec3::new(f(x.x), f(x.y), f(x.z)))),
+            _ => Ok(Value::Num(f(n(0)?))),
+        }
+    };
+    Ok(match name {
+        "sin" => f1(f64::sin)?,
+        "cos" => f1(f64::cos)?,
+        "tan" => f1(f64::tan)?,
+        "asin" => f1(f64::asin)?,
+        "acos" => f1(f64::acos)?,
+        "atan" => f1(f64::atan)?,
+        "sqrt" => f1(f64::sqrt)?,
+        "abs" => f1(f64::abs)?,
+        "floor" => f1(f64::floor)?,
+        "ceil" => f1(f64::ceil)?,
+        "round" => f1(f64::round)?,
+        "exp" => f1(f64::exp)?,
+        "ln" => f1(f64::ln)?,
+        "radians" => f1(f64::to_radians)?,
+        "degrees" => f1(f64::to_degrees)?,
+        "atan2" => {
+            arity(2)?;
+            Value::Num(n(0)?.atan2(n(1)?))
+        }
+        "pow" => {
+            arity(2)?;
+            Value::Num(n(0)?.powf(n(1)?))
+        }
+        "min" | "max" => {
+            if a.is_empty() {
+                return Err(Error::new(span, format!("`{name}` needs at least one argument")));
+            }
+            let mut best = n(0)?;
+            for i in 1..a.len() {
+                let x = n(i)?;
+                best = if name == "min" { best.min(x) } else { best.max(x) };
+            }
+            Value::Num(best)
+        }
+        "clamp" => {
+            arity(3)?;
+            Value::Num(n(0)?.clamp(n(1)?, n(2)?))
+        }
+        "mix" => {
+            arity(3)?;
+            let t = n(2)?;
+            match (&a[0], &a[1]) {
+                (Value::Num(x), Value::Num(y)) => Value::Num(x + (y - x) * t),
+                _ => Value::Vec(v(0)?.lerp(v(1)?, t)),
+            }
+        }
+        "smoothstep" => {
+            arity(3)?;
+            let t = ((n(2)? - n(0)?) / (n(1)? - n(0)?)).clamp(0.0, 1.0);
+            Value::Num(t * t * (3.0 - 2.0 * t))
+        }
+        "length" => {
+            arity(1)?;
+            Value::Num(v(0)?.length())
+        }
+        "normalize" => {
+            arity(1)?;
+            Value::Vec(v(0)?.normalize_or_zero())
+        }
+        "dot" => {
+            arity(2)?;
+            Value::Num(v(0)?.dot(v(1)?))
+        }
+        "cross" => {
+            arity(2)?;
+            Value::Vec(v(0)?.cross(v(1)?))
+        }
+        "vec" | "rgb" => {
+            arity(3)?;
+            Value::Vec(DVec3::new(n(0)?, n(1)?, n(2)?))
+        }
+        "hsv" => {
+            arity(3)?;
+            Value::Vec(hsv_to_rgb(n(0)?, n(1)?, n(2)?))
+        }
+        "rand" => {
+            let seed = if a.is_empty() { 0.0 } else { n(0)? };
+            let salt = if a.len() > 1 { n(1)? } else { 0.0 };
+            if a.len() > 2 {
+                return Err(Error::new(span, "`rand` takes up to 2 arguments: rand(seed, salt)"));
+            }
+            Value::Num(hash01(seed, salt))
+        }
+        "len" => {
+            arity(1)?;
+            match &a[0] {
+                Value::List(l) => Value::Num(l.len() as f64),
+                Value::Str(s) => Value::Num(s.chars().count() as f64),
+                other => return Err(Error::new(span, format!("`len` needs a list, got a {}", other.type_name()))),
+            }
+        }
+        "checker" => {
+            if a.len() != 2 && a.len() != 3 {
+                return Err(Error::new(span, "`checker` takes (color_a, color_b) or (color_a, color_b, size)"));
+            }
+            let size = if a.len() == 3 { n(2)? } else { 1.0 };
+            let mk = |key: &str, value: Value| Item { key: key.into(), value, span };
+            Value::Block(Rc::new(Block {
+                kind: "checker".into(),
+                items: vec![mk("a", Value::Vec(v(0)?)), mk("b", Value::Vec(v(1)?)), mk("size", Value::Num(size))],
+                span,
+            }))
+        }
+        _ => {
+            let mut e = Error::new(span, format!("unknown function `{name}`"));
+            if let Some(s) = suggest(name, BUILTIN_FUNCS.iter().copied()) {
+                e = e.hint(format!("did you mean `{s}`?"));
+            }
+            return Err(e);
+        }
+    })
+}
