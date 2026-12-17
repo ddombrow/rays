@@ -1,0 +1,79 @@
+# rays
+
+A scene description language in the spirit of [POV-Ray](https://www.povray.org/),
+and a CPU path tracer to render it, written in Rust. It is designed so that
+people *and* AI models can write scenes, render them, look at the result and
+iterate: exact solids and CSG instead of meshes, physically based materials,
+and error messages that point at the problem and suggest the fix.
+
+![CSG, glass and metal](docs/images/showcase.png)
+
+```
+settings { width 800  height 450  samples 128 }
+camera   { position <0, 2, 6>  look_at <0, 0.5, 0>  fov 35 }
+sun      { elevation 40  azimuth -35 }
+
+plane  { material { color checker(#ddd, #888, 0.5) } }
+sphere { center <0, 0.7, 0>  radius 0.7  material glass }
+
+difference {
+  box { size 1.2 }
+  cylinder { from <0, -1, 0>  to <0, 1, 0>  radius 0.35 }
+  material { color #c8402a  roughness 0.35 }
+  translate <-1.9, 0.6, 0>
+}
+```
+
+## Features
+
+- **Language:** blocks and properties, variables, loops, functions, and
+  "copy and modify" (`ball { translate <1, 0, 0> }`). See
+  [docs/language.md](docs/language.md).
+- **Exact geometry:** spheres, boxes, cylinders, cones, tori and planes are
+  intersected exactly, and CSG (`union`, `intersection`, `difference`) works
+  on the ray's inside-segments, as in POV-Ray.
+- **Metaballs:** `blob { sphere { } cylinder { } }`, ray-traced directly
+  with exact root finding.
+- **Renderer:** unidirectional path tracing with next-event estimation and
+  MIS, a metal/glass/plastic material model, sun, point and sphere lights,
+  HDRI skies, depth of field, adaptive sampling, and
+  [Open Image Denoise](https://www.openimagedenoise.org/).
+- **Studio:** a browser editor in the style of the old POV-Ray editor, with
+  live error checking and a render window that fills in as it renders,
+  built with [Topcoat](https://github.com/tokio-rs/topcoat). See
+  [studio/README.md](studio/README.md).
+- **Preview:** `rays view` opens a fast rasterized 3D view that reloads on save.
+
+![Metaballs](docs/images/blob.png)
+
+## Getting started
+
+Needs Rust 1.99+ and [just](https://github.com/casey/just). Linux x86-64 is
+what it's tested on; the denoiser download in `scripts/fetch-oidn.sh` is for
+that platform.
+
+```sh
+just setup                  # fetch Open Image Denoise (checksum-verified)
+just render showcase        # examples/showcase.ray -> examples/showcase.png
+just preview blob           # quick half-size look
+just check my.ray           # validate without rendering
+just view my.ray            # live 3D preview window
+just serve                  # browser editor on http://127.0.0.1:3000
+just test
+```
+
+Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
+
+## Roadmap
+
+1. ✅ Language, scene IR, exact primitives and ray-CSG, path tracer, CLI
+2. ✅ Metaballs
+3. Polygon-mesh modeling with semantic selectors (`top face`, not vertex 417)
+   and subdivision surfaces
+4. Spline patches and NURBS, with loft, revolve and sweep builders
+5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
