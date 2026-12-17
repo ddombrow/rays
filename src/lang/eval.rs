@@ -63,7 +63,7 @@ pub const BLOCK_KINDS: &[&str] = &[
     "cylinder", "cone", "plane", "torus", "blob", "union", "intersection", "difference", "checker",
 ];
 
-const BUILTIN_FUNCS: &[&str] = &[
+pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
     "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker",

@@ -18,9 +18,9 @@ setup:
 build: setup
     cargo build --release
 
-# run the test suite
+# run the test suite (the CLI and the studio)
 test: setup
-    cargo test --release
+    cargo test --release --workspace
 
 # render a scene to PNG (e.g. `just render studio -s 512`)
 render scene *args: setup
@@ -46,6 +46,35 @@ open scene *args:
     out="${f%.*}.png"
     {{rays}} render "$f" -o "$out" {{args}}
     xdg-open "$out" >/dev/null 2>&1 &
+
+# Listens on 127.0.0.1:3000; set HOST and PORT to change that.
+# browser editor in the style of the POV-Ray editor, for the scenes under `dir`
+serve dir=".": _studio
+    ./target/release/rays-studio {{dir}}
+
+# The server itself still listens only on localhost; Ctrl+C stops both.
+# `tailscale serve` allows HTTPS ports 443, 8443 and 10000 only.
+# the studio on your tailnet over HTTPS, via `tailscale serve`
+tailnet dir="." https="10000" port="3000": _studio
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v tailscale >/dev/null || { echo "tailscale isn't installed" >&2; exit 1; }
+    PORT={{port}} ./target/release/rays-studio {{dir}} &
+    studio=$!
+    trap 'kill $studio 2>/dev/null' EXIT
+    sleep 0.5
+    kill -0 $studio 2>/dev/null || { echo "the studio didn't start (is port {{port}} taken? try port=3001)" >&2; exit 1; }
+    # Ctrl+C is the normal way out; don't report it as a failure
+    stopped=0
+    trap 'stopped=1' INT
+    tailscale serve --https={{https}} http://127.0.0.1:{{port}} || [ $stopped = 1 ]
+
+# build the studio and bundle its assets
+[private]
+_studio: setup
+    @command -v topcoat >/dev/null || { echo "needs the Topcoat CLI: cargo install topcoat-cli" >&2; exit 1; }
+    cargo build --release -p rays-studio
+    cd studio && topcoat asset bundle --release
 
 # validate a scene without rendering
 check scene: setup

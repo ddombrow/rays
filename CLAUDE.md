@@ -28,6 +28,13 @@ the result and iterate.
   transparent, planes are 100 m squares.
 - `src/lang/tests.rs` — language tests, including exact error positions and
   hints. Add a case when adding a property or an error message.
+- `studio/` — `rays-studio`, a browser editor (POV-Ray-editor style) built
+  with [Topcoat](https://github.com/tokio-rs/topcoat) (server-rendered Rust,
+  Tailwind, Topcoat UI components vendored in `studio/src/components`).
+  `editor.js` is the client: highlighting, live check, render controls. The
+  render streams over SSE (`/api/events`); `Renderer::render_live` gives it
+  rows as they finish and can be cancelled. Needs `cargo install topcoat-cli`
+  (Rust 1.99+) for `topcoat asset bundle`; `just serve` does it all.
 - `docs/language.md` — the language reference. **Keep it in sync** with
   `lower.rs` when adding properties or blocks.
 - `examples/` — scenes.
@@ -41,6 +48,8 @@ just setup                # once: fetch Open Image Denoise into third_party/
 just check scene.ray      # fast validation
 just snapshot scene.ray   # rasterized preview → scene.view.png (~1 s): check shapes/layout
 just view scene.ray       # interactive window for the human; reloads on save
+just serve                # browser editor for the human, on 127.0.0.1:3000
+just tailnet              # same, shared on the tailnet via `tailscale serve`
 just preview scene.ray    # quick look (half size, 16 spp)
 just render scene.ray     # full quality → scene.png
 just test                 # unit tests

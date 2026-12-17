@@ -12,7 +12,7 @@ pub mod sky;
 pub mod world;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use glam::DVec3;
 use rayon::prelude::*;
@@ -117,10 +117,19 @@ impl<'a> Renderer<'a> {
     }
 
     pub fn render(&self, progress: impl Fn(usize, usize) + Sync) -> Image {
+        let total = self.scene.settings.height as usize;
+        let done = AtomicUsize::new(0);
+        let on_row = |_: u32, _: &[DVec3]| progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+        self.render_live(on_row, &AtomicBool::new(false)).expect("not cancelled")
+    }
+
+    /// Render, handing each finished row (y, linear pixels) to `on_row` as
+    /// it completes, in no particular order. Returns None if `cancel` was
+    /// set before the end.
+    pub fn render_live(&self, on_row: impl Fn(u32, &[DVec3]) + Sync, cancel: &AtomicBool) -> Option<Image> {
         let s = &self.scene.settings;
         let (w, h) = (s.width, s.height);
         let cam = CameraRig::new(&self.scene.camera, w, h);
-        let done = AtomicUsize::new(0);
         let taken = AtomicUsize::new(0);
         let exposure = 2f64.powf(s.exposure);
         // Adaptive sampling: after `min_spp`, stop a pixel once the standard
@@ -130,6 +139,9 @@ impl<'a> Renderer<'a> {
         let rows: Vec<Vec<(DVec3, Aux)>> = (0..h)
             .into_par_iter()
             .map(|y| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
                 let mut row = Vec::with_capacity(w as usize);
                 for x in 0..w {
                     let mut rng = Rng::new(
@@ -171,21 +183,24 @@ impl<'a> Renderer<'a> {
                     let nf = n as f64;
                     row.push((sum / nf, Aux { albedo: aux_sum.albedo / nf, normal: aux_sum.normal / nf }));
                 }
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress(n, h as usize);
+                let colors: Vec<DVec3> = row.iter().map(|p| p.0).collect();
+                on_row(y, &colors);
                 row
             })
             .collect();
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let avg_samples = taken.into_inner() as f64 / (w as f64 * h as f64);
         let flat: Vec<(DVec3, Aux)> = rows.into_iter().flatten().collect();
-        Image {
+        Some(Image {
             width: w,
             height: h,
             pixels: flat.iter().map(|p| p.0).collect(),
             avg_samples,
             albedo: flat.iter().map(|p| p.1.albedo).collect(),
             normal: flat.iter().map(|p| p.1.normal).collect(),
-        }
+        })
     }
 
     fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> (DVec3, Aux) {

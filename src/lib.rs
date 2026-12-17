@@ -1,5 +1,6 @@
 //! rays: a scene description language and path tracer.
 
+pub use glam;
 pub mod lang;
 pub mod mesh;
 pub mod render;

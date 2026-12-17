@@ -1,0 +1,29 @@
+# Topcoat UI install state. Managed by `topcoat ui`.
+version = 1
+components_dir = "src/components"
+
+[theme]
+name = "neutral"
+registry = "topcoat"
+hash = "sha256:5e370e648fef95d78c8b048d99be7f7d79fd82132f8c9cc1ce854d3b73024137"
+file = "styles.css"
+
+[registries.topcoat.components.badge]
+hash = "sha256:4d9c160f211e8a29a0fcad069f104229a5b4629bf9774fd2f490b747175f90d8"
+file = "src/components/badge.rs"
+
+[registries.topcoat.components.button]
+hash = "sha256:53bddb06a7db178a09d1e9395c1edb5e055b5f50107e8d4708ca029ecc1593af"
+file = "src/components/button.rs"
+
+[registries.topcoat.components.kbd]
+hash = "sha256:a563cfed3a2de8ff263a53ed360a53324ac04bb44e58f3bb821d48777f3375f7"
+file = "src/components/kbd.rs"
+
+[registries.topcoat.components.progress]
+hash = "sha256:4ca216a40620bdb7df1e882bd57c061f1f7e08e65a2a737d8dbafbc38d91069f"
+file = "src/components/progress.rs"
+
+[registries.topcoat.components.spinner]
+hash = "sha256:b6f56c33a0fe596251eda25d24be84c463f6ec04a4ecefcbd70ec2fc20cfa38d"
+file = "src/components/spinner.rs"
