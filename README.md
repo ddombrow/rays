@@ -59,6 +59,10 @@ difference {
   glasses, vases, chess pieces; partial turns are capped), and `loft` skins
   a series of outlines along a path (square to round). See
   `examples/lathe.ray`.
+- **Global illumination and area lights:** the path tracer bounces light
+  between surfaces (color bleeding, caustics); `rect_light` and
+  `disk_light` are panel and disk lights for interiors, sampled directly.
+  See `examples/cornell.ray`.
 - **Bézier patches:** `patch` (POV-Ray's `bicubic_patch`), 16 control points
   with exact normals. `examples/teapot.ray` is the Utah teapot (Martin
   Newell's data as adapted by Alexander Enzmann for POV-Ray's sample scene,
@@ -88,6 +92,8 @@ difference {
 ![A wine glass, a vase, a cutaway bowl, chess pawns and a perfume bottle, from revolve and loft](docs/images/lathe.png)
 
 ![The Utah teapot in chrome over a checkered floor, after POV-Ray's teapot.pov](docs/images/teapot.png)
+
+![A Cornell box lit by one ceiling panel: color bleeding and a caustic](docs/images/cornell.png)
 
 ## Getting started
 

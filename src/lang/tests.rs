@@ -754,3 +754,37 @@ fn patch_errors() {
     fails(&format!("patch {{ points [{pts}, <1, 0, 0>]  steps 0 }}"), 1, 194, &["whole number from 1"]);
     fails(&format!("patch {{ points [{pts}, <1, 0, 0>]  step 4 }}"), 1, 194, &["did you mean `steps`"]);
 }
+
+#[test]
+fn area_lights() {
+    let s = ok("rect_light { center <0, 2, 0>  width 2  height 0.5  power 100 }");
+    let Light::Rect { center, u, v, power, .. } = s.lights[0] else { panic!("{:?}", s.lights[0]) };
+    assert_eq!((center, power), (DVec3::new(0.0, 2.0, 0.0), 100.0));
+    assert!(u.cross(v).normalize().abs_diff_eq(DVec3::NEG_Y, 1e-12), "a ceiling light by default");
+    near(u.length() * v.length() * 4.0, 1.0);
+    // its body: black, glowing with radiance P / (π A), the lit face at `center`
+    let Node::Primitive { material, light: Some(0), transform, .. } = &s.objects[0] else { panic!() };
+    let m = &s.materials[*material];
+    near(m.emission.x, 100.0 / std::f64::consts::PI);
+    assert!((transform.transform_point3(DVec3::NEG_Y).y - 2.0).abs() < 1e-9 || (transform.transform_point3(DVec3::Y).y - 2.0).abs() < 1e-9);
+    // a window: facing in, width across, height up
+    let s = ok("rect_light { center <0, 1, -3>  look_at <0, 1, 0>  width 1.2  height 1.6 }");
+    let Light::Rect { u, v, .. } = s.lights[0] else { panic!() };
+    assert!(u.cross(v).normalize().abs_diff_eq(DVec3::Z, 1e-12));
+    near(v.y.abs(), 0.8);
+    let s = ok("disk_light { center <0, 2, 0>  radius 0.3  normal <1, -1, 0> }");
+    let Light::Disk { normal, radius, .. } = s.lights[0] else { panic!() };
+    assert!(normal.abs_diff_eq(DVec3::new(1.0, -1.0, 0.0).normalize(), 1e-12));
+    near(radius, 0.3);
+}
+
+#[test]
+fn area_light_errors() {
+    fails("rect_light { normal <0, 0, 0> }", 1, 14, &["can't be <0, 0, 0>"]);
+    fails("rect_light { normal <0, -1, 0>  look_at <0, 0, 0> }", 1, 33, &["either `normal` or `look_at`"]);
+    fails("disk_light { center <1, 2, 3>  look_at <1, 2, 3> }", 1, 32, &["points nowhere"]);
+    fails("rect_light { radius 1 }", 1, 14, &["not a property of `rect_light`"]);
+    fails("disk_light { width 1 }", 1, 14, &["not a property of `disk_light`"]);
+    fails("rect_light { width -1 }", 1, 14, &["greater than 0"]);
+    fails("disk_light { radus 1 }", 1, 14, &["did you mean `radius`"]);
+}

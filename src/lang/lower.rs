@@ -981,7 +981,7 @@ pub fn lower(root: &Block) -> Result<Scene, Error> {
             }
             "settings" => l.settings(b)?,
             "sky" => l.sky(b)?,
-            "point_light" | "sun" | "sphere_light" => l.light(b)?,
+            "point_light" | "sun" | "sphere_light" | "rect_light" | "disk_light" => l.light(b)?,
             k if GEOMETRY.contains(&k) => {
                 let node = l.geometry(b, DMat4::IDENTITY, default_mat)?;
                 l.scene.objects.push(node);
@@ -1447,25 +1447,89 @@ impl Lowerer {
                         _ => unreachable!(),
                     }
                 }
-                let index = self.scene.lights.len();
-                self.scene.lights.push(Light::Sphere { center, radius, color, power });
-                let emission = color * power / (4.0 * std::f64::consts::PI.powi(2) * radius * radius);
-                let mat = self.intern(Material {
-                    color: ColorSource::Solid { color: DVec3::ZERO },
-                    roughness: 1.0,
-                    emission,
-                    ..Material::default()
-                });
-                self.scene.objects.push(Node::Primitive {
-                    shape: Shape::Sphere,
-                    transform: DMat4::from_translation(center) * DMat4::from_scale(DVec3::splat(radius)),
-                    material: mat,
-                    light: Some(index),
-                });
+                self.light_body(
+                    Light::Sphere { center, radius, color, power },
+                    Shape::Sphere,
+                    DMat4::from_translation(center) * DMat4::from_scale(DVec3::splat(radius)),
+                );
+            }
+            "rect_light" | "disk_light" => {
+                let rect = b.kind == "rect_light";
+                let size_keys: &[&str] = if rect { &["width", "height"] } else { &["radius"] };
+                check_keys(b, &[&["center", "normal", "look_at", "color", "power"], size_keys].concat(), false)?;
+                let mut center = DVec3::new(0.0, 3.0, 0.0);
+                let (mut width, mut height, mut radius) = (1.0, 1.0, 0.5);
+                let mut power = 1000.0;
+                let (mut normal, mut look_at) = (None, None);
+                for it in &b.items {
+                    match it.key.as_str() {
+                        "center" => center = as_vec(it)?,
+                        "width" => width = positive(it, as_num(it)?)?,
+                        "height" => height = positive(it, as_num(it)?)?,
+                        "radius" => radius = positive(it, as_num(it)?)?,
+                        "normal" => normal = Some((it, as_vec(it)?)),
+                        "look_at" => look_at = Some((it, as_vec(it)?)),
+                        "color" => color = as_color(it)?,
+                        "power" => power = as_num(it)?,
+                        _ => unreachable!(),
+                    }
+                }
+                // the side that shines
+                let n = match (normal, look_at) {
+                    (Some(_), Some((it, _))) => {
+                        return Err(Error::new(it.span, format!("give a `{}` either `normal` or `look_at`, not both", b.kind)))
+                    }
+                    (Some((it, n)), None) => {
+                        if n.length() < 1e-12 {
+                            return Err(Error::new(it.span, "`normal` can't be <0, 0, 0>: it is the direction the light shines"));
+                        }
+                        n.normalize()
+                    }
+                    (None, Some((it, p))) => {
+                        if (p - center).length() < 1e-12 {
+                            return Err(Error::new(it.span, "`look_at` is the light's own center, so it points nowhere")
+                                .hint("look at a point the light should shine on, such as the middle of a table"));
+                        }
+                        (p - center).normalize()
+                    }
+                    (None, None) => DVec3::NEG_Y, // a ceiling light
+                };
+                let q = rot_y_to(n);
+                // a thin body just behind the lit face, which sits at `center`
+                let t = 1e-4 * if rect { width.max(height) } else { radius };
+                if rect {
+                    let (u, v) = (q * DVec3::X * (width / 2.0), q * DVec3::NEG_Z * (height / 2.0));
+                    self.light_body(
+                        Light::Rect { center, u, v, color, power },
+                        Shape::Cube,
+                        DMat4::from_translation(center - n * (t / 2.0)) * DMat4::from_quat(q) * DMat4::from_scale(DVec3::new(width / 2.0, t / 2.0, height / 2.0)),
+                    );
+                } else {
+                    self.light_body(
+                        Light::Disk { center, normal: n, radius, color, power },
+                        Shape::Cylinder,
+                        DMat4::from_translation(center - n * t) * DMat4::from_quat(q) * DMat4::from_scale(DVec3::new(radius, t, radius)),
+                    );
+                }
             }
             _ => unreachable!(),
         }
         Ok(())
+    }
+
+    /// Add a light and its visible body: black, glowing with the light's
+    /// radiance on its lit side.
+    fn light_body(&mut self, light: Light, shape: Shape, transform: DMat4) {
+        let index = self.scene.lights.len();
+        let emission = light.radiance();
+        self.scene.lights.push(light);
+        let mat = self.intern(Material {
+            color: ColorSource::Solid { color: DVec3::ZERO },
+            roughness: 1.0,
+            emission,
+            ..Material::default()
+        });
+        self.scene.objects.push(Node::Primitive { shape, transform, material: mat, light: Some(index) });
     }
 
     fn material(&mut self, b: &Block) -> Result<usize, Error> {

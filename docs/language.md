@@ -197,6 +197,9 @@ Power units match Blender/Cycles.
 sun          { elevation 40  azimuth 30  strength 3  angle 0.5  color #fff }
 point_light  { position <2, 3, 1>  power 1000  color #fff }
 sphere_light { center <2, 3, 1>  radius 0.25  power 1000  color #fff }
+rect_light   { center <0, 2.9, 0>  width 1  height 0.5  power 300 }          // a ceiling panel
+rect_light   { center <0, 1.5, -3>  look_at <0, 1, 0>  width 1.2  height 1.6  power 800 }   // a window
+disk_light   { center <0, 2.5, 0>  radius 0.3  normal <0, -1, 0>  power 200 }
 ```
 
 - `sun`: infinitely far. `elevation` above the horizon and `azimuth`
@@ -207,6 +210,18 @@ sphere_light { center <2, 3, 1>  radius 0.25  power 1000  color #fff }
 - `point_light`: `power` in watts; a few hundred to a few thousand at 2–5 m.
 - `sphere_light`: a visible glowing ball; gives soft shadows and nice
   highlights. Prefer it to `point_light`.
+- `rect_light` and `disk_light`: a visible glowing panel or disk, lit on
+  one side only: the side `normal` points to (default `<0, -1, 0>`, a
+  ceiling light), or toward `look_at`. A `rect_light` is `width` across and
+  `height` along its other side (up, for a light facing sideways like a
+  window); a `disk_light` has a `radius`. Bigger lights give softer
+  shadows. These are the lights for interiors.
+- Light bounces between surfaces (global illumination) always: walls
+  tint what's near them and rooms are lit by their own walls; see
+  `examples/cornell.ray`. To light a scene with something glowing, use a
+  light rather than an `emission` material: lights are aimed at directly,
+  while glowing materials are only found when light bounces into them,
+  which is noisy, and the `clamp` setting dims them when seen indirectly.
 
 ## Geometry
 

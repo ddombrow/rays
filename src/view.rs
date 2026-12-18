@@ -137,7 +137,10 @@ fn build(context: &Context, scene: &Scene) -> Built {
                 }
                 suns.push(sun);
             }
-            SceneLight::Point { position, color, power } | SceneLight::Sphere { center: position, color, power, .. } => {
+            SceneLight::Point { position, color, power }
+            | SceneLight::Sphere { center: position, color, power, .. }
+            | SceneLight::Rect { center: position, color, power, .. }
+            | SceneLight::Disk { center: position, color, power, .. } => {
                 points.push(PointLight::new(
                     context,
                     (power / (4.0 * std::f64::consts::PI)) as f32,

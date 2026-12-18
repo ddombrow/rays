@@ -26,7 +26,7 @@ use sampling::{concentric_disk, luminance, power_heuristic, Rng};
 use sky::Env;
 use world::World;
 
-use crate::scene::{Camera, Light, Scene};
+use crate::scene::{Camera, Scene};
 
 /// A linear-light HDR image.
 pub struct Image {
@@ -251,12 +251,9 @@ impl<'a> Renderer<'a> {
             // Emission. Light bodies are MIS-weighted against light sampling.
             if hit.light != NO_LIGHT {
                 aux.get_or_insert(Aux { albedo: aux_tint.min(DVec3::ONE), normal: -ray.d });
-                if hit.n.dot(ray.d) < 0.0 {
-                    let w = if prev_delta {
-                        1.0
-                    } else {
-                        power_heuristic(prev_pdf, lights::sphere_pdf(&lights[hit.light as usize], prev_p))
-                    };
+                let light = &lights[hit.light as usize];
+                if lights::lit_side(light, hit.n, ray.d) {
+                    let w = if prev_delta { 1.0 } else { power_heuristic(prev_pdf, lights::pdf(light, prev_p, hit.p)) };
                     l += clamp(beta * mat.emission * w, depth);
                 }
                 break;
@@ -329,8 +326,8 @@ pub fn warnings(scene: &Scene) -> Vec<String> {
         w.push("scene has no lights, a black sky and nothing emissive: the image will be black".into());
     }
     for l in &scene.lights {
-        if let Light::Point { position, .. } | Light::Sphere { center: position, .. } = l {
-            if (*position - scene.camera.position).length() < 1e-3 {
+        if let Some(position) = l.position() {
+            if (position - scene.camera.position).length() < 1e-3 {
                 w.push("a light sits exactly at the camera position".into());
             }
         }

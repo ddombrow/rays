@@ -28,7 +28,8 @@ the result and iterate.
   `trimesh.rs` triangle meshes: one BVH per mesh, shared by every
   placement (`Node::Mesh` → `scene.meshes[i]`); rays move into mesh space.
   `bvh.rs` binned-SAH BVH used by the world and by meshes.
-  `bsdf.rs` material model, `lights.rs` NEE,
+  `bsdf.rs` material model, `lights.rs` NEE (point, sun, sphere, rect,
+  disk; `pdf` must match `sample` for MIS, see its tests),
   `world.rs` top-level BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
 - `src/render/denoise.rs` — OIDN denoising with prefiltered albedo/normal
   guides; `radiance()` records the guides (through mirrors and clear glass).

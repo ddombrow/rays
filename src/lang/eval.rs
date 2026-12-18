@@ -120,7 +120,7 @@ impl Value {
 
 /// Every block kind the language knows. Lowering validates their contents.
 pub const BLOCK_KINDS: &[&str] = &[
-    "camera", "sky", "settings", "point_light", "sun", "sphere_light", "material", "sphere", "box",
+    "camera", "sky", "settings", "point_light", "sun", "sphere_light", "rect_light", "disk_light", "material", "sphere", "box",
     "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "patch", "union", "intersection", "difference", "checker",
 ];
 

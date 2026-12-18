@@ -112,6 +112,34 @@ pub enum Light {
     Sun { direction: DVec3, color: DVec3, strength: f64, angle: f64 },
     /// A visible glowing sphere. Power in watts.
     Sphere { center: DVec3, radius: f64, color: DVec3, power: f64 },
+    /// A glowing rectangle, lit on one side: the side `u × v` points to.
+    /// `u` and `v` are half its edges (at right angles). Power in watts.
+    Rect { center: DVec3, u: DVec3, v: DVec3, color: DVec3, power: f64 },
+    /// A glowing disk, lit on the side `normal` points to. Power in watts.
+    Disk { center: DVec3, normal: DVec3, radius: f64, color: DVec3, power: f64 },
+}
+
+impl Light {
+    /// Where a light is, for hints and approximate previews (the sun has no place).
+    pub fn position(&self) -> Option<DVec3> {
+        match *self {
+            Light::Point { position, .. } => Some(position),
+            Light::Sphere { center, .. } | Light::Rect { center, .. } | Light::Disk { center, .. } => Some(center),
+            Light::Sun { .. } => None,
+        }
+    }
+
+    /// The radiance of an area light's surface: Cycles' convention, power
+    /// spread over its area and out into the hemisphere (P / πA).
+    pub fn radiance(&self) -> DVec3 {
+        use std::f64::consts::PI;
+        match *self {
+            Light::Sphere { radius, color, power, .. } => color * power / (PI * 4.0 * PI * radius * radius),
+            Light::Rect { u, v, color, power, .. } => color * power / (PI * 4.0 * u.cross(v).length()),
+            Light::Disk { radius, color, power, .. } => color * power / (PI * PI * radius * radius),
+            Light::Point { .. } | Light::Sun { .. } => DVec3::ZERO,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
