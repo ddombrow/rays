@@ -20,15 +20,21 @@ const PER_SPAN: usize = 48;
 impl Spline {
     /// Needs at least two distinct points (three for a closed one).
     pub fn new(points: Vec<DVec3>, closed: bool) -> Spline {
+        Spline::with_ends(points, closed, None, None)
+    }
+
+    /// An open spline whose ends are steered by unseen points before the
+    /// first and after the last (by default each end carries straight on).
+    pub fn with_ends(points: Vec<DVec3>, closed: bool, before: Option<DVec3>, after: Option<DVec3>) -> Spline {
         let n = points.len();
         let spans = if closed { n } else { n - 1 };
         let p = |i: isize| -> DVec3 {
             if closed {
                 points[i.rem_euclid(n as isize) as usize]
             } else if i < 0 {
-                2.0 * points[0] - points[1]
+                before.unwrap_or(2.0 * points[0] - points[1])
             } else if i as usize >= n {
-                2.0 * points[n - 1] - points[n - 2]
+                after.unwrap_or(2.0 * points[n - 1] - points[n - 2])
             } else {
                 points[i as usize]
             }

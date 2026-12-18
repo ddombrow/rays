@@ -1,0 +1,86 @@
+// Turned and lofted things: outlines spun around an axis (`revolve`, like
+// POV-Ray's lathe and sor) and skins through cross-sections (`loft`).
+// A wine glass, a vase, a cutaway bowl, chess pawns and a perfume bottle
+// that goes from square to round.
+
+settings { width 1280 height 720 samples 160 }
+camera { position <0.05, 0.3, 0.78>  look_at <0, 0.1, 0>  fov 36  aperture 0.004 }
+sun { elevation 34  azimuth -50  strength 3.2  angle 4 }
+sphere_light { center <0.6, 0.7, 0.6>  radius 0.15  power 60  color #ffe6c8 }
+sky { zenith #4d5a6e  horizon #c9c2b6  ground #4a3c30 }
+
+plane { material { color #6e4a30  roughness 0.45 } }                // the table
+box { min <-3, 0, -0.75>  max <3, 2, -0.7>  material { color #d9d2c5  roughness 0.9 } }
+
+// ---- a wine glass: one outline, out over the foot, up the stem, round the
+// bowl, over the rim and back down inside. It starts and ends on the axis,
+// so it is a closed solid; ends on the axis meet it squarely.
+revolve {
+  profile spline([
+    <0, 0, 0>, <0.034, 0.0005, 0>, <0.036, 0.003, 0>, <0.03, 0.005, 0>, <0.008, 0.009, 0>,
+    <0.0042, 0.02, 0>, <0.0038, 0.07, 0>, <0.008, 0.088, 0>, <0.03, 0.1, 0>,
+    <0.042, 0.13, 0>, <0.04, 0.165, 0>, <0.036, 0.19, 0>, <0.0345, 0.1905, 0>,
+    <0.0385, 0.165, 0>, <0.0405, 0.13, 0>, <0.029, 0.102, 0>, <0.008, 0.092, 0>, <0, 0.0915, 0>,
+  ])
+  sides 160  segments 96
+  material glass
+  translate <-0.07, 0, 0.05>
+}
+
+// ---- a vase with a wall: outside up to the lip, inside back down
+revolve {
+  profile spline([
+    <0, 0, 0>, <0.045, 0, 0>, <0.058, 0.02, 0>, <0.08, 0.08, 0>, <0.072, 0.15, 0>,
+    <0.038, 0.21, 0>, <0.032, 0.24, 0>, <0.042, 0.27, 0>, <0.037, 0.272, 0>,
+    <0.027, 0.24, 0>, <0.033, 0.21, 0>, <0.066, 0.15, 0>, <0.073, 0.08, 0>, <0.051, 0.022, 0>, <0, 0.008, 0>,
+  ])
+  sides 128  segments 96
+  material { color #2f5d7c  roughness 0.12 }
+  translate <-0.27, 0, -0.17>
+}
+
+// ---- a bowl cut open (`angle` less than 360), so the wall shows
+revolve {
+  profile spline([
+    <0, 0, 0>, <0.035, 0, 0>, <0.045, 0.008, 0>, <0.075, 0.045, 0>, <0.095, 0.09, 0>,
+    <0.089, 0.092, 0>, <0.069, 0.05, 0>, <0.04, 0.017, 0>, <0, 0.012, 0>,
+  ])
+  angle 270  sides 96  segments 72
+  material { color #e9e2d0  roughness 0.3 }
+  rotate <0, -15, 0>
+  translate <0.25, 0, -0.07>
+}
+
+// ---- chess pawns, turned from a smooth outline
+let pawn = revolve {
+  profile spline([
+    <0, 0, 0>, <0.024, 0, 0>, <0.025, 0.006, 0>, <0.019, 0.011, 0>, <0.017, 0.016, 0>,
+    <0.009, 0.04, 0>, <0.014, 0.046, 0>, <0.007, 0.05, 0>, <0.0105, 0.058, 0>,
+    <0.0125, 0.067, 0>, <0.0095, 0.077, 0>, <0, 0.0805, 0>,
+  ])
+  sides 64
+}
+pawn { material { color #ece3cf  roughness 0.25 }  translate <0.07, 0, 0.13> }
+pawn { material { color #ece3cf  roughness 0.25 }  translate <0.125, 0, 0.2> }
+pawn { material { color #241b16  roughness 0.2 }  translate <0.02, 0, 0.22> }
+
+// ---- a perfume bottle: lofted from a square base to a round neck
+let sq = 0.033
+let square = [<-sq, -sq, 0>, <sq, -sq, 0>, <sq, sq, 0>, <-sq, sq, 0>]
+fn ring(r) = spline([<r, 0, 0>, <r * 0.7071, r * 0.7071, 0>, <0, r, 0>, <-r * 0.7071, r * 0.7071, 0>, <-r, 0, 0>, <-r * 0.7071, -r * 0.7071, 0>, <0, -r, 0>, <r * 0.7071, -r * 0.7071, 0>], true)
+loft {
+  path [<0, 0, 0>, <0, 0.13, 0>]
+  profiles [square, square, ring(0.024), ring(0.011), ring(0.011)]
+  positions [0, 0.62, 0.8, 0.92, 1]
+  sides 64  segments 64
+  material { color #e7f2e4  transmission 1  ior 1.5  roughness 0 }
+  rotate <0, 20, 0>
+  translate <0.1, 0, -0.14>
+}
+// its stopper, turned
+revolve {
+  profile [<0, 0, 0>, <0.016, 0, 0>, <0.016, 0.012, 0>, <0.022, 0.016, 0>, <0.022, 0.034, 0>, <0.018, 0.04, 0>, <0, 0.04, 0>]
+  segments 48
+  material gold
+  translate <0.1, 0.13, -0.14>
+}

@@ -449,6 +449,75 @@ sweep {                                                     // a twisted, taperi
 - Raise `segments` for long paths with tight bends: a sweep is made of
   straight pieces.
 
+### Revolve and loft
+
+A **revolve** spins an outline around the Y axis, like a lathe: glasses,
+vases, bowls, bottles, chess pieces, columns. x is the distance from the
+axis and y the height.
+
+```
+revolve {                                     // a pawn
+  profile spline([<0, 0, 0>, <0.024, 0, 0>, <0.019, 0.011, 0>, <0.009, 0.04, 0>,
+                  <0.014, 0.046, 0>, <0.007, 0.05, 0>, <0.0125, 0.067, 0>, <0, 0.08, 0>])
+}
+revolve {                                     // a cup with a flat bottom, cut open
+  profile [<0, 0, 0>, <0.04, 0, 0>, <0.04, 0.09, 0>, <0.036, 0.09, 0>, <0.036, 0.004, 0>, <0, 0.004, 0>]
+  angle 270
+}
+```
+
+| property | |
+|---|---|
+| `profile [<x, y, 0>, ...]` | an outline with sharp corners, open (repeat the first point at the end to close it) |
+| `profile spline(...)` | a smooth outline, open or closed |
+| `angle` | degrees to turn, up to 360 (default); it turns like `rotate <0, angle, 0>`, from +x toward -z |
+| `sides` | points along a spline profile (24 for an open one, 32 for a closed one) |
+| `segments` | steps around the axis (48 for a full turn) |
+| `caps` | close the cut faces when `angle` is less than 360 (default `true`) |
+
+- An outline that **starts and ends on the axis** (x = 0) is a solid:
+  out along the bottom, up the outside, and for a hollow thing over the
+  lip and back down the inside. A spline that ends on the axis meets it
+  squarely, so the top of a pawn is round, not pointed.
+- A closed outline away from the axis makes a ring (a torus-like solid).
+  Any other open outline is a thin surface; walk it with the outside on
+  your right (bottom to top along the outside) so it faces out.
+- Points can't have x below 0: the outline would cross the axis.
+
+A **loft** passes a skin through several outlines placed along a path:
+a bottle that goes from square to round, a boat hull from its sections, a
+nozzle.
+
+```
+let square = [<-0.03, -0.03, 0>, <0.03, -0.03, 0>, <0.03, 0.03, 0>, <-0.03, 0.03, 0>]
+fn ring(r) = spline([<r, 0, 0>, <0, r, 0>, <-r, 0, 0>, <0, -r, 0>], true)
+loft {
+  path [<0, 0, 0>, <0, 0.13, 0>]
+  profiles [square, square, ring(0.024), ring(0.011)]
+  positions [0, 0.6, 0.8, 1]
+}
+```
+
+| property | |
+|---|---|
+| `path` | an open spline (or list of points) the outlines are placed along, like a sweep's |
+| `profiles [a, b, ...]` | the outlines, in order: lists of corners or splines, all closed or all open |
+| `positions [0, ..., 1]` | where along the path each outline sits (0 = start, 1 = end; default evenly spaced). Before the first and after the last, the shape holds steady |
+| `sides` | points around each outline when they have to be resampled (default 32) |
+| `segments` | steps along the path (12 per span between path points or per pair of profiles, at least 16) |
+| `caps` | close the ends of closed outlines (default `true`) |
+
+- Each point of the skin follows a smooth curve through the outlines,
+  so a loft through several outlines bulges and narrows smoothly.
+- If every outline is a list with the same number of corners, the corners
+  are joined directly and stay sharp. Otherwise each outline is resampled
+  to `sides` evenly spaced points, and the skin is smooth.
+- Each outline's starting point is matched to the previous one's, so the
+  skin doesn't twist.
+
+Like sweeps, revolves and lofts are meshes: copies are cheap and they can
+go inside a `mesh`.
+
 ## Materials
 
 ```

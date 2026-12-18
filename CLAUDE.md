@@ -16,8 +16,9 @@ the result and iterate.
   depending on the point folds to constants. A new op needs all three
   number types, and `intervals_contain_samples` must pass.
 - `src/spline.rs` — centripetal Catmull–Rom splines measured by arc length,
-  rotation-minimizing frames, ear clipping. `sweep` (in `lower.rs`) turns
-  them into meshes, so sweeps share geometry like any mesh.
+  rotation-minimizing frames, ear clipping. `sweep`, `revolve` and `loft`
+  (in `lower.rs`, built on `outline` + `grid`) turn them into meshes, so
+  they share geometry like any mesh.
 - `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
@@ -110,8 +111,9 @@ lighting and materials before calling a scene done.
 3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
    content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
-4. ✅ Splines (`spline`, `at`, `tangent`, `orient`) and `sweep` (profile along a path, taper, twist).
-   Next: spline patches and NURBS (truck), with loft and revolve builders.
+4. ✅ Splines (`spline`, `at`, `tangent`, `orient`), `sweep` (profile along a path, taper, twist),
+   `revolve` (lathe) and `loft` (skin through outlines); `examples/lathe.ray`.
+   Next: spline patches and NURBS (truck).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
 
 Later: height fields from greyscale images (`height_field`, and images

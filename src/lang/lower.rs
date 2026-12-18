@@ -11,7 +11,7 @@ use super::eval::{Block, Item, Value};
 use super::trace::{self, Returns};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale", "orient"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -49,13 +49,27 @@ struct MeshCache {
 }
 
 /// Properties that define a mesh's geometry.
-const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep"];
+const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep", "revolve", "loft"];
 /// Properties that define a sweep's geometry.
 const SWEEP_PARAMS: &[&str] = &["path", "radius", "profile", "sides", "segments", "taper", "twist", "caps"];
+/// Properties that define a revolve's geometry.
+const REVOLVE_PARAMS: &[&str] = &["profile", "angle", "sides", "segments", "caps"];
+/// Properties that define a loft's geometry.
+const LOFT_PARAMS: &[&str] = &["path", "profiles", "positions", "sides", "segments", "caps"];
 
 /// Blocks that become triangle meshes.
 fn is_mesh_kind(kind: &str) -> bool {
-    kind == "mesh" || kind == "sweep"
+    matches!(kind, "mesh" | "sweep" | "revolve" | "loft")
+}
+
+/// The properties that define a mesh-like block's geometry.
+fn mesh_params(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "sweep" => SWEEP_PARAMS,
+        "revolve" => REVOLVE_PARAMS,
+        "loft" => LOFT_PARAMS,
+        _ => MESH_PARAMS,
+    }
 }
 
 /// A mesh being built, in its own space.
@@ -112,6 +126,9 @@ impl Geom {
         for t in &self.tris {
             let p = t.map(|i| self.positions[i as usize]);
             let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            if face == DVec3::ZERO {
+                continue; // no area, no direction (e.g. where a taper ends in a point)
+            }
             for k in 0..3 {
                 let (e1, e2) = (p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]);
                 n[t[k] as usize] += face * e1.angle_between(e2);
@@ -159,8 +176,8 @@ fn mesh_id(b: &Rc<Block>, with_transforms: bool, cache: &mut MeshCache) -> u32 {
 }
 
 fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
-    let params = if b.kind == "sweep" { SWEEP_PARAMS } else { MESH_PARAMS };
-    let mut k = vec![if b.kind == "sweep" { 1000 } else { 1001 }];
+    let params = mesh_params(&b.kind);
+    let mut k = vec![1000 + ["mesh", "sweep", "revolve", "loft"].iter().position(|m| *m == b.kind).unwrap_or(0) as u64];
     for it in &b.items {
         let tag = match params.iter().position(|p| *p == it.key) {
             Some(i) => i as u64,
@@ -203,10 +220,11 @@ fn triangle(it: &Item, v: &Value) -> Result<[u32; 3], Error> {
 
 /// The geometry of a `mesh` or `sweep` block, in its own space.
 fn geometry_of(b: &Block) -> Result<Geom, Error> {
-    if b.kind == "sweep" {
-        sweep_geometry(b)
-    } else {
-        mesh_geometry(b)
+    match b.kind.as_str() {
+        "sweep" => sweep_geometry(b),
+        "revolve" => revolve_geometry(b),
+        "loft" => loft_geometry(b),
+        _ => mesh_geometry(b),
     }
 }
 
@@ -219,28 +237,204 @@ fn count(it: &Item, min: f64, max: f64) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
+/// A 2D outline for `sweep`, `revolve` and `loft`.
+struct Outline {
+    pts: Vec<(f64, f64)>,
+    /// A loop (the last point joins the first).
+    closed: bool,
+    /// Corners stay sharp (each edge gets its own vertices).
+    sharp: bool,
+}
+
+/// How a plain list of points is read as an outline.
+#[derive(Clone, Copy, PartialEq)]
+enum Lists {
+    /// Always a closed outline (`sweep`, `loft`).
+    Closed,
+    /// An open line, unless the last point repeats the first (`revolve`).
+    OpenUnlessRepeated,
+}
+
+/// Read an outline from `v` (a list of corners or a spline), given in the
+/// property `key` at `span`. Splines are cut into `n` pieces.
+fn outline(span: Span, key: &str, v: &Value, n: usize, lists: Lists) -> Result<Outline, Error> {
+    match v {
+        Value::List(l) => {
+            let mut pts = Vec::new();
+            for (i, v) in l.iter().enumerate() {
+                match v {
+                    Value::Vec(v) if v.is_finite() => pts.push((v.x, v.y)),
+                    v => return Err(Error::new(span, format!("`{key}` needs corners <x, y, 0>, but item {i} is a {}", v.type_name()))),
+                }
+            }
+            let closed = match lists {
+                Lists::Closed => true,
+                Lists::OpenUnlessRepeated => {
+                    let repeated = pts.len() > 1 && pts[0] == pts[pts.len() - 1];
+                    if repeated {
+                        pts.pop();
+                    }
+                    repeated
+                }
+            };
+            pts.dedup();
+            if closed && pts.len() < 3 {
+                let mut e = Error::new(span, format!("a closed `{key}` outline needs at least 3 corners, got {}", pts.len()));
+                if lists == Lists::Closed {
+                    e = Error::new(span, format!("a `{key}` list is a closed outline and needs at least 3 corners, got {}", pts.len()))
+                        .hint(format!("for a flat strip, use an open spline: `{key} spline([<-0.1, 0, 0>, <0.1, 0, 0>])`"));
+                }
+                return Err(e);
+            }
+            if pts.len() < 2 {
+                return Err(Error::new(span, format!("`{key}` needs at least 2 different points, got {}", pts.len())));
+            }
+            Ok(Outline { pts, closed, sharp: true })
+        }
+        Value::Spline(s) => {
+            let m = if s.closed { n } else { n + 1 };
+            let pts = (0..m).map(|i| {
+                let q = s.at(i as f64 / n as f64);
+                (q.x, q.y)
+            });
+            Ok(Outline { pts: pts.collect(), closed: s.closed, sharp: false })
+        }
+        v => Err(Error::new(span, format!("`{key}` must be a list of corners or a spline, got a {}", v.type_name()))),
+    }
+}
+
+/// Turn a closed outline counter-clockwise (keeping its first point
+/// first), so surfaces built from it face out. Errors if it has no area.
+fn counter_clockwise(o: &mut Outline, span: Span) -> Result<(), Error> {
+    let area = crate::spline::signed_area(&o.pts);
+    if area.abs() < 1e-18 {
+        return Err(Error::new(span, "the profile has no area: its points are all on one line")
+            .hint("give corners as <x, y, 0>: x across the path, y up from it"));
+    }
+    if area < 0.0 {
+        o.pts[1..].reverse();
+    }
+    Ok(())
+}
+
+/// A sheet of quads over a grid: `steps` steps of rows (plus one more row
+/// unless `wrap_rows`, where the last step joins the first row), each row
+/// holding the columns `cols`; column ends join if `wrap_cols`. `pos` places
+/// (row, column). Columns where `weld` is true are one vertex shared by every
+/// row (a point on an axis). Quads face along d(column) × d(row), or the
+/// other way if `flip`.
+#[allow(clippy::too_many_arguments)]
+fn grid(
+    g: &mut Geom,
+    steps: usize,
+    wrap_rows: bool,
+    cols: &[usize],
+    wrap_cols: bool,
+    flip: bool,
+    pos: impl Fn(usize, usize) -> DVec3,
+    weld: impl Fn(usize) -> bool,
+) {
+    let rows = if wrap_rows { steps } else { steps + 1 };
+    let w = cols.len();
+    let mut idx = Vec::with_capacity(rows * w);
+    let mut welded: Vec<Option<u32>> = vec![None; w];
+    for i in 0..rows {
+        for (k, &c) in cols.iter().enumerate() {
+            let shared = if weld(c) { welded[k] } else { None };
+            let id = shared.unwrap_or_else(|| {
+                g.positions.push(pos(i, c));
+                g.positions.len() as u32 - 1
+            });
+            if weld(c) {
+                welded[k] = Some(id);
+            }
+            idx.push(id);
+        }
+    }
+    for i in 0..steps {
+        let (r0, r1) = (i, (i + 1) % rows);
+        for k in 0..w {
+            let k1 = if k + 1 < w { k + 1 } else if wrap_cols { 0 } else { continue };
+            let (a, b) = (idx[r0 * w + k], idx[r0 * w + k1]);
+            let (c, d) = (idx[r1 * w + k1], idx[r1 * w + k]);
+            for t in [[a, b, c], [a, c, d]] {
+                if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                    g.tris.push(if flip { [t[0], t[2], t[1]] } else { t });
+                }
+            }
+        }
+    }
+}
+
+/// A grid over an outline: one sheet for a smooth outline, or one per edge
+/// for a sharp one, so its corners stay crisp.
+fn outline_grid(g: &mut Geom, o: &Outline, steps: usize, wrap_rows: bool, flip: bool, pos: impl Fn(usize, usize) -> DVec3, weld: impl Fn(usize) -> bool) {
+    let np = o.pts.len();
+    if o.sharp {
+        let edges = if o.closed { np } else { np - 1 };
+        for e in 0..edges {
+            grid(g, steps, wrap_rows, &[e, (e + 1) % np], false, flip, &pos, &weld);
+        }
+    } else {
+        grid(g, steps, wrap_rows, &(0..np).collect::<Vec<_>>(), o.closed, flip, &pos, &weld);
+    }
+}
+
+/// Flat caps: the polygon `pts`, placed by `place`, at each of `ends`
+/// (where, flipped?). Appended with their own face normals.
+fn caps(g: &mut Geom, pts: &[(f64, f64)], ends: &[(usize, bool)], place: impl Fn(usize, (f64, f64)) -> DVec3) {
+    let tri = crate::spline::triangulate(pts);
+    let mut cap = Geom::default();
+    for &(i, flip) in ends {
+        let base = cap.positions.len() as u32;
+        cap.positions.extend(pts.iter().map(|&p| place(i, p)));
+        cap.tris.extend(tri.iter().map(|t| {
+            let t = t.map(|k| k + base);
+            if flip { [t[0], t[2], t[1]] } else { t }
+        }));
+    }
+    cap.smooth(); // each cap is flat, so this is its face normal
+    g.append(cap, &DMat4::IDENTITY);
+}
+
+/// A `path` property: a spline, or a list of points made into one.
+fn path_of(b: &Block, kind: &str) -> Result<crate::spline::Spline, Error> {
+    let Some(pit) = b.items.iter().rev().find(|i| i.key == "path") else {
+        return Err(Error::new(b.span, format!("`{kind}` needs a `path`")).hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`"));
+    };
+    match &pit.value {
+        Value::Spline(s) => Ok((**s).clone()),
+        Value::List(l) => super::eval::spline_from(l, false, pit.span),
+        v => Err(Error::new(pit.span, format!("`path` must be a spline, got a {}", v.type_name()))
+            .hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`")),
+    }
+}
+
+/// `caps true|false`, default true.
+fn caps_flag(b: &Block) -> Result<bool, Error> {
+    match b.items.iter().rev().find(|i| i.key == "caps") {
+        Some(it) => match &it.value {
+            Value::Bool(v) => Ok(*v),
+            v => Err(Error::new(it.span, format!("`caps` must be true or false, got a {}", v.type_name()))),
+        },
+        None => Ok(true),
+    }
+}
+
+/// Default steps along a path: 12 per span between its points.
+fn path_segments(path: &crate::spline::Spline, min: usize) -> usize {
+    let spans = if path.closed { path.points.len() } else { path.points.len() - 1 };
+    (12 * spans).clamp(min, 2000)
+}
+
 /// `sweep`: a profile moved along a path, as a mesh.
 fn sweep_geometry(b: &Block) -> Result<Geom, Error> {
-    use crate::spline::{signed_area, triangulate, Spline};
     let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
-    let Some(pit) = get("path") else {
-        return Err(Error::new(b.span, "`sweep` needs a `path`").hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`"));
-    };
-    let owned;
-    let path: &Spline = match &pit.value {
-        Value::Spline(s) => s,
-        Value::List(l) => {
-            owned = super::eval::spline_from(l, false, pit.span)?;
-            &owned
-        }
-        v => return Err(Error::new(pit.span, format!("`path` must be a spline, got a {}", v.type_name()))
-            .hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`")),
-    };
+    let path = path_of(b, "sweep")?;
     let sides = get("sides").map(|it| count(it, 3.0, 1024.0)).transpose()?;
-    let spans = if path.closed { path.points.len() } else { path.points.len() - 1 };
     let segments = match get("segments") {
         Some(it) => count(it, 1.0, 100_000.0)?,
-        None => (12 * spans).clamp(16, 2000),
+        None => path_segments(&path, 16),
     };
     let taper = match get("taper") {
         Some(it) => {
@@ -253,16 +447,9 @@ fn sweep_geometry(b: &Block) -> Result<Geom, Error> {
         None => 1.0,
     };
     let twist = get("twist").map(as_num).transpose()?.unwrap_or(0.0).to_radians();
-    let caps = match get("caps") {
-        Some(it) => match &it.value {
-            Value::Bool(v) => *v,
-            v => return Err(Error::new(it.span, format!("`caps` must be true or false, got a {}", v.type_name()))),
-        },
-        None => true,
-    };
+    let caps_on = caps_flag(b)?;
 
-    // the profile: 2D points, whether it is a closed loop, sharp corners?
-    let (mut prof, closed, sharp): (Vec<(f64, f64)>, bool, bool) = match (get("radius"), get("profile")) {
+    let mut prof = match (get("radius"), get("profile")) {
         (Some(_), Some(p)) => return Err(Error::new(p.span, "give a sweep either `radius` (a round tube) or `profile`, not both")),
         (None, None) => {
             return Err(Error::new(b.span, "`sweep` needs a `radius` (a round tube) or a `profile`")
@@ -275,48 +462,18 @@ fn sweep_geometry(b: &Block) -> Result<Geom, Error> {
                 let a = i as f64 / n as f64 * std::f64::consts::TAU;
                 (r * a.cos(), r * a.sin())
             });
-            (pts.collect(), true, false)
+            Outline { pts: pts.collect(), closed: true, sharp: false }
         }
-        (None, Some(p)) => match &p.value {
-            Value::List(l) => {
-                let mut pts = Vec::new();
-                for (i, v) in l.iter().enumerate() {
-                    match v {
-                        Value::Vec(v) if v.is_finite() => pts.push((v.x, v.y)),
-                        v => return Err(Error::new(p.span, format!("`profile` needs corners <x, y, 0>, but item {i} is a {}", v.type_name()))),
-                    }
-                }
-                if pts.len() < 3 {
-                    return Err(Error::new(p.span, format!("a `profile` list is a closed outline and needs at least 3 corners, got {}", pts.len()))
-                        .hint("for a flat strip, use an open spline: `profile spline([<-0.1, 0, 0>, <0.1, 0, 0>])`"));
-                }
-                (pts, true, true)
-            }
-            Value::Spline(s) => {
-                let n = sides.unwrap_or(if s.closed { 24 } else { 8 });
-                let m = if s.closed { n } else { n + 1 };
-                let pts = (0..m).map(|i| {
-                    let q = s.at(i as f64 / n as f64);
-                    (q.x, q.y)
-                });
-                (pts.collect(), s.closed, false)
-            }
-            v => return Err(Error::new(p.span, format!("`profile` must be a list of corners or a spline, got a {}", v.type_name()))),
-        },
+        (None, Some(p)) => {
+            let n = sides.unwrap_or(if matches!(&p.value, Value::Spline(s) if s.closed) { 24 } else { 8 });
+            outline(p.span, "profile", &p.value, n, Lists::Closed)?
+        }
     };
-    if closed {
-        let area = signed_area(&prof);
-        if area.abs() < 1e-18 {
-            return Err(Error::new(get("profile").map(|i| i.span).unwrap_or(b.span), "the profile has no area: its points are all on one line")
-                .hint("give corners as <x, y, 0>: x across the path, y up from it"));
-        }
-        if area < 0.0 {
-            prof.reverse(); // counter-clockwise, so the surface faces out
-        }
+    if prof.closed {
+        counter_clockwise(&mut prof, get("profile").map(|i| i.span).unwrap_or(b.span))?;
     }
 
     let frames = path.frames(segments);
-    let rings = if path.closed { segments } else { segments + 1 };
     let ring = |i: usize, (x, y): (f64, f64)| -> DVec3 {
         let f = &frames[i];
         let u = i as f64 / segments as f64;
@@ -325,50 +482,251 @@ fn sweep_geometry(b: &Block) -> Result<Geom, Error> {
         f.p + (f.r * (x * cs - y * sn) + f.s * (x * sn + y * cs)) * k
     };
     let mut g = Geom::default();
-    let np = prof.len();
-    let edges = if closed { np } else { np - 1 };
-    // a strip of quads between profile points a and b, along the path
-    let strip = |g: &mut Geom, cols: &[usize]| {
-        let base = g.positions.len() as u32;
-        let w = cols.len() as u32;
-        for i in 0..rings {
-            for &c in cols {
-                g.positions.push(ring(i, prof[c]));
-            }
-        }
-        let steps = segments as u32;
-        for i in 0..steps {
-            let (r0, r1) = (i % rings as u32, (i + 1) % rings as u32);
-            for c in 0..w {
-                let c1 = if c + 1 < w { c + 1 } else if closed && !sharp { 0 } else { continue };
-                let (a, bb) = (base + r0 * w + c, base + r0 * w + c1);
-                let (cc, d) = (base + r1 * w + c1, base + r1 * w + c);
-                g.tris.push([a, bb, cc]);
-                g.tris.push([a, cc, d]);
-            }
-        }
-    };
-    if sharp {
-        for e in 0..edges {
-            strip(&mut g, &[e, (e + 1) % np]);
-        }
-    } else {
-        strip(&mut g, &(0..np).collect::<Vec<_>>());
-    }
+    outline_grid(&mut g, &prof, segments, path.closed, false, |i, c| ring(i, prof.pts[c]), |_| false);
     g.smooth();
-    if caps && closed && !path.closed {
-        let tri = triangulate(&prof);
-        let mut cap = Geom::default();
-        for (i, flip) in [(0, true), (segments, false)] {
-            let base = cap.positions.len() as u32;
-            cap.positions.extend(prof.iter().map(|&p| ring(i, p)));
-            cap.tris.extend(tri.iter().map(|t| {
-                let t = t.map(|k| k + base);
-                if flip { [t[0], t[2], t[1]] } else { t }
-            }));
+    if caps_on && prof.closed && !path.closed {
+        caps(&mut g, &prof.pts, &[(0, true), (segments, false)], ring);
+    }
+    Ok(g)
+}
+
+/// `revolve`: an outline spun around the Y axis (a lathe).
+fn revolve_geometry(b: &Block) -> Result<Geom, Error> {
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let Some(p) = get("profile") else {
+        return Err(Error::new(b.span, "`revolve` needs a `profile`: the outline to spin around the Y axis")
+            .hint("`profile [<0, 0, 0>, <0.3, 0, 0>, <0.25, 0.5, 0>, <0.1, 0.8, 0>]` (x = distance from the axis, y = height)"));
+    };
+    let angle = match get("angle") {
+        Some(it) => {
+            let a = as_num(it)?;
+            if !(a > 0.0 && a <= 360.0) {
+                return Err(Error::new(it.span, format!("`angle` must be more than 0 and at most 360 degrees, got {a}")));
+            }
+            a
         }
-        cap.smooth(); // each cap is flat, so this is its face normal
-        g.append(cap, &DMat4::IDENTITY);
+        None => 360.0,
+    };
+    let full = angle == 360.0;
+    let segments = match get("segments") {
+        Some(it) => count(it, if full { 3.0 } else { 1.0 }, 100_000.0)?,
+        None => ((angle / 7.5).ceil() as usize).max(2),
+    };
+    let sides = get("sides").map(|it| count(it, 2.0, 1024.0)).transpose()?;
+    let caps_on = caps_flag(b)?;
+
+    // control points must stay on the +x side of the axis
+    let corners: Vec<DVec3> = match &p.value {
+        Value::List(l) => l.iter().filter_map(|v| if let Value::Vec(v) = v { Some(*v) } else { None }).collect(),
+        Value::Spline(s) => s.points.clone(),
+        _ => Vec::new(),
+    };
+    if let Some(bad) = corners.iter().find(|v| v.x < 0.0) {
+        return Err(Error::new(p.span, format!("the profile crosses the Y axis: the point <{}, {}, {}> has x = {}", bad.x, bad.y, bad.z, bad.x))
+            .hint("a revolve spins the outline around the Y axis, and x is the distance from it: keep x at 0 or more"));
+    }
+    let n = sides.unwrap_or(if matches!(&p.value, Value::Spline(s) if s.closed) { 32 } else { 24 });
+    // an open spline ending on the axis meets it square (as if mirrored
+    // across it), so the pole is smooth rather than a point
+    let mut value = p.value.clone();
+    if let Value::Spline(s) = &p.value
+        && !s.closed
+    {
+        let pts = &s.points;
+        let mirror = |a: DVec3, b: DVec3| (a.x == 0.0).then_some(DVec3::new(-b.x, b.y, b.z));
+        let (before, after) = (mirror(pts[0], pts[1]), mirror(pts[pts.len() - 1], pts[pts.len() - 2]));
+        if before.is_some() || after.is_some() {
+            value = Value::Spline(Rc::new(crate::spline::Spline::with_ends(pts.clone(), false, before, after)));
+        }
+    }
+    let mut prof = outline(p.span, "profile", &value, n, Lists::OpenUnlessRepeated)?;
+    for q in &mut prof.pts {
+        q.0 = q.0.max(0.0); // a spline may dip a hair past the axis
+    }
+    let extent = prof.pts.iter().fold(0.0f64, |m, q| m.max(q.0.abs()).max(q.1.abs()));
+    let eps = 1e-9 * extent.max(1.0);
+    let on_axis = |q: (f64, f64)| q.0 <= eps;
+    if prof.pts.iter().all(|&q| on_axis(q)) {
+        return Err(Error::new(p.span, "the profile lies on the Y axis, so spinning it makes nothing")
+            .hint("x is the distance from the axis: give some points an x above 0"));
+    }
+    // an open outline from the axis back to the axis bounds a solid, so
+    // orient it like a closed one
+    let solid = prof.closed || (on_axis(prof.pts[0]) && on_axis(prof.pts[prof.pts.len() - 1]));
+    if prof.closed {
+        counter_clockwise(&mut prof, p.span)?;
+    } else if solid && crate::spline::signed_area(&prof.pts) < 0.0 {
+        prof.pts.reverse();
+    }
+
+    let step = angle.to_radians() / segments as f64;
+    // `rotate <0, a, 0>` turns +x toward -z: so does this
+    let place = |i: usize, (x, y): (f64, f64)| -> DVec3 {
+        let (sn, cs) = (step * i as f64).sin_cos();
+        DVec3::new(x * cs, y, -x * sn)
+    };
+    let mut g = Geom::default();
+    outline_grid(&mut g, &prof, segments, full, true, |i, c| place(i, prof.pts[c]), |c| on_axis(prof.pts[c]));
+    g.smooth();
+    if caps_on && solid && !full {
+        let mut pts = prof.pts.clone();
+        if !prof.closed {
+            pts.dedup_by(|a, b| on_axis(*a) && on_axis(*b));
+        }
+        if pts.len() >= 3 && crate::spline::signed_area(&pts).abs() > 1e-18 {
+            caps(&mut g, &pts, &[(0, false), (segments, true)], place);
+        }
+    }
+    Ok(g)
+}
+
+/// Points evenly spaced by distance along a polyline (or loop).
+fn resample(pts: &[(f64, f64)], closed: bool, n: usize) -> Vec<(f64, f64)> {
+    let mut ring: Vec<DVec3> = pts.iter().map(|&(x, y)| DVec3::new(x, y, 0.0)).collect();
+    if closed {
+        ring.push(ring[0]);
+    }
+    let mut acc = vec![0.0];
+    for w in ring.windows(2) {
+        acc.push(acc[acc.len() - 1] + (w[1] - w[0]).length());
+    }
+    let total = acc[acc.len() - 1];
+    let m = if closed { n } else { n + 1 };
+    let mut out = Vec::with_capacity(m);
+    let mut j = 0;
+    for i in 0..m {
+        let d = total * i as f64 / n as f64;
+        while j + 2 < acc.len() && acc[j + 1] < d {
+            j += 1;
+        }
+        let span = acc[j + 1] - acc[j];
+        let t = if span > 0.0 { ((d - acc[j]) / span).clamp(0.0, 1.0) } else { 0.0 };
+        let q = ring[j].lerp(ring[j + 1], t);
+        out.push((q.x, q.y));
+    }
+    out
+}
+
+/// `loft`: a skin through several outlines placed along a path.
+fn loft_geometry(b: &Block) -> Result<Geom, Error> {
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let path = path_of(b, "loft")?;
+    if path.closed {
+        return Err(Error::new(get("path").unwrap().span, "a loft's `path` must be open: it runs from the first profile to the last")
+            .hint("for a ring with the same outline all round, use `sweep` with a closed path"));
+    }
+    let Some(pit) = get("profiles") else {
+        return Err(Error::new(b.span, "`loft` needs `profiles`: the outlines it passes through, in order along the path")
+            .hint("`profiles [[<-1, -1, 0>, <1, -1, 0>, <1, 1, 0>, <-1, 1, 0>], spline([<1, 0, 0>, <0, 1, 0>, <-1, 0, 0>, <0, -1, 0>], true)]`"));
+    };
+    let Value::List(list) = &pit.value else {
+        return Err(Error::new(pit.span, format!("`profiles` must be a list of outlines, got a {}", pit.value.type_name())));
+    };
+    if list.len() < 2 {
+        return Err(Error::new(pit.span, format!("a loft needs at least 2 profiles, got {}", list.len()))
+            .hint("with one outline all the way along, use `sweep`"));
+    }
+    let sides = get("sides").map(|it| count(it, 2.0, 1024.0)).transpose()?;
+    let segments = match get("segments") {
+        Some(it) => count(it, 1.0, 100_000.0)?,
+        None => path_segments(&path, 16).max(12 * (list.len() - 1)).min(2000),
+    };
+    let caps_on = caps_flag(b)?;
+
+    // where along the path each profile sits
+    let at: Vec<f64> = match get("positions") {
+        Some(it) => {
+            let Value::List(l) = &it.value else {
+                return Err(Error::new(it.span, format!("`positions` must be a list of numbers from 0 to 1, got a {}", it.value.type_name())));
+            };
+            if l.len() != list.len() {
+                return Err(Error::new(it.span, format!("`positions` has {} numbers but there are {} profiles: give one per profile", l.len(), list.len())));
+            }
+            let mut at = Vec::new();
+            for v in l.iter() {
+                match v {
+                    Value::Num(u) if (0.0..=1.0).contains(u) && at.last().is_none_or(|&prev| *u > prev) => at.push(*u),
+                    _ => return Err(Error::new(it.span, "`positions` must be numbers from 0 to 1 that go up, one per profile")
+                        .hint("0 is the start of the path and 1 its end, e.g. `positions [0, 0.7, 1]`")),
+                }
+            }
+            at
+        }
+        None => (0..list.len()).map(|k| k as f64 / (list.len() - 1) as f64).collect(),
+    };
+
+    let key = |k: usize| format!("profiles[{k}]");
+    let n = sides.unwrap_or(32);
+    let mut profs = Vec::new();
+    for (k, v) in list.iter().enumerate() {
+        let mut o = outline(pit.span, &key(k), v, n, Lists::Closed)?;
+        if o.closed {
+            counter_clockwise(&mut o, pit.span)?;
+        }
+        profs.push(o);
+    }
+    if profs.iter().any(|o| o.closed != profs[0].closed) {
+        return Err(Error::new(pit.span, "a loft's profiles must all be closed outlines or all open strips")
+            .hint("lists are closed outlines; `spline([...], true)` is closed, `spline([...])` open"));
+    }
+    let closed = profs[0].closed;
+    // the same corners everywhere keep them sharp; otherwise even points
+    let sharp = profs.iter().all(|o| o.sharp && o.pts.len() == profs[0].pts.len());
+    if !sharp {
+        for o in &mut profs {
+            if o.sharp || o.pts.len() != n + !closed as usize {
+                o.pts = resample(&o.pts, closed, n);
+            }
+            o.sharp = false;
+        }
+    }
+    let np = profs[0].pts.len();
+    // start each loop at the point nearest the previous loop's start (by
+    // the best cyclic shift), so the skin doesn't twist
+    if closed {
+        for k in 1..profs.len() {
+            let (prev, cur) = (&profs[k - 1].pts, &profs[k].pts);
+            let cost = |s: usize| -> f64 {
+                (0..np).map(|i| {
+                    let (a, b) = (prev[i], cur[(i + s) % np]);
+                    (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
+                }).sum()
+            };
+            let best = (0..np).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap_or(0);
+            profs[k].pts.rotate_left(best);
+        }
+    }
+
+    // each corner follows a smooth curve from profile to profile
+    // (Catmull–Rom with uneven spacing), held steady outside the positions
+    let blend = |u: f64, c: usize| -> (f64, f64) {
+        let u = u.clamp(at[0], at[at.len() - 1]);
+        let k = at.windows(2).position(|w| u <= w[1]).unwrap_or(at.len() - 2);
+        let p = |k: usize| DVec3::new(profs[k].pts[c].0, profs[k].pts[c].1, 0.0);
+        let slope = |k: usize| {
+            let (a, z) = (k.saturating_sub(1), (k + 1).min(at.len() - 1));
+            (p(z) - p(a)) / (at[z] - at[a])
+        };
+        let h = at[k + 1] - at[k];
+        let t = (u - at[k]) / h;
+        let (t2, t3) = (t * t, t * t * t);
+        let q = p(k) * (2.0 * t3 - 3.0 * t2 + 1.0)
+            + slope(k) * h * (t3 - 2.0 * t2 + t)
+            + p(k + 1) * (-2.0 * t3 + 3.0 * t2)
+            + slope(k + 1) * h * (t3 - t2);
+        (q.x, q.y)
+    };
+    let frames = path.frames(segments);
+    let place = |i: usize, (x, y): (f64, f64)| -> DVec3 { frames[i].p + frames[i].r * x + frames[i].s * y };
+    let rows: Vec<Vec<(f64, f64)>> = (0..=segments).map(|i| (0..np).map(|c| blend(i as f64 / segments as f64, c)).collect()).collect();
+    let shape = Outline { pts: profs[0].pts.clone(), closed, sharp };
+    let mut g = Geom::default();
+    outline_grid(&mut g, &shape, segments, false, false, |i, c| place(i, rows[i][c]), |_| false);
+    g.smooth();
+    if caps_on && closed {
+        for (i, flip) in [(0, true), (segments, false)] {
+            caps(&mut g, &rows[i], &[(i, flip)], place);
+        }
     }
     Ok(g)
 }
@@ -411,7 +769,7 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
                     v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
                 }
             }
-            "mesh" | "sweep" => match &it.value {
+            "mesh" | "sweep" | "revolve" | "loft" => match &it.value {
                 Value::Block(c) if is_mesh_kind(&c.kind) => children.push(c.clone()),
                 _ => return Err(Error::new(it.span, format!("`{}` inside `mesh` must be a block", it.key))),
             },
@@ -438,7 +796,7 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
             return Err(Error::new(m.span, "a mesh inside another mesh can't have its own material")
                 .hint("the whole mesh shares one: move `material` up to the outer `mesh`, or put the meshes in a `union`"));
         }
-        let params = if c.kind == "sweep" { SWEEP_PARAMS } else { MESH_PARAMS };
+        let params = mesh_params(&c.kind);
         check_keys(&c, &[params, TRANSFORMS].concat(), false)?;
         let child = geometry_of(&c)?;
         g.append(child, &transforms(&c)?);
@@ -1086,8 +1444,7 @@ impl Lowerer {
             "torus" => &["center", "normal", "major", "minor"],
             "blob" => &["reach", "sphere", "cylinder"],
             "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
-            "mesh" => MESH_PARAMS,
-            "sweep" => SWEEP_PARAMS,
+            "mesh" | "sweep" | "revolve" | "loft" => mesh_params(&b.kind),
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();

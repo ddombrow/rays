@@ -55,6 +55,10 @@ difference {
   Link macro), and `sweep` to move a profile along a path, with taper and
   twist (hoses, cables, mouldings, ribbons; after Gilles Tran's
   ExtrudeSpline). See `examples/splines.ray`.
+- **Revolve and loft:** `revolve` spins an outline around an axis (lathe:
+  glasses, vases, chess pieces; partial turns are capped), and `loft` skins
+  a series of outlines along a path (square to round). See
+  `examples/lathe.ray`.
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -76,6 +80,8 @@ difference {
 ![A prairie of mesh grass after Gilles Tran's MakeGrass](docs/images/prairie.png)
 
 ![A chain, a hose, twisted candles and a ribbon, from splines and sweeps](docs/images/splines.png)
+
+![A wine glass, a vase, a cutaway bowl, chess pawns and a perfume bottle, from revolve and loft](docs/images/lathe.png)
 
 ## Getting started
 
@@ -101,8 +107,7 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
-4. Splines and sweeps (✅); next, spline patches and NURBS, with loft and
-   revolve builders
+4. Splines, sweeps, revolve and loft (✅); next, spline patches and NURBS
 5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
 
 ## License

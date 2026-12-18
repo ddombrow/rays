@@ -38,6 +38,11 @@ fn num(expr: &str) -> f64 {
 }
 
 #[track_caller]
+fn near_by(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() < tol, "{a} != {b}");
+}
+
+#[track_caller]
 fn near(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-9, "{a} != {b}");
 }
@@ -610,4 +615,97 @@ fn sweep_errors() {
     fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  caps 1 }", 1, 48, &["true or false"]);
     fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  raduis 1 }", 1, 38, &["did you mean `radius`"]);
     fails("mesh { sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  segmens 3 } }", 1, 55, &["did you mean `segments`"]);
+}
+
+/// The volume a closed mesh encloses: positive when its triangles face out.
+fn volume(m: &Mesh) -> f64 {
+    m.triangles.iter().map(|t| {
+        let [a, b, c] = t.map(|i| v3(m.positions[i as usize]));
+        a.dot(b.cross(c)) / 6.0
+    }).sum()
+}
+
+#[test]
+fn revolve_lathes() {
+    use std::f64::consts::PI;
+    // a sharp outline from the axis out and back: an n-sided cylinder,
+    // welded at the poles, facing out
+    let s = ok("revolve { profile [<0, 0, 0>, <1, 0, 0>, <1, 2, 0>, <0, 2, 0>]  segments 64 }");
+    let m = &s.meshes[0];
+    let n = 64.0;
+    near_by(volume(m), n / 2.0 * (2.0 * PI / n).sin() * 2.0, 1e-5);
+    for t in &m.triangles {
+        assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "no degenerate triangles at the poles");
+    }
+    // drawn the other way round, it still faces out
+    let s = ok("revolve { profile [<0, 2, 0>, <1, 2, 0>, <1, 0, 0>, <0, 0, 0>]  segments 64 }");
+    assert!(volume(&s.meshes[0]) > 0.0);
+    // a closed outline away from the axis: a torus-like ring, 2π · x̄ · area
+    let s = ok("revolve { profile [<2, 0, 0>, <3, 0, 0>, <3, 1, 0>, <2, 1, 0>, <2, 0, 0>]  segments 720 }");
+    near_by(volume(&s.meshes[0]), 2.0 * PI * 2.5, 1e-3);
+    // a quarter turn, capped: a quarter of the volume, still closed and facing out
+    let s = ok("revolve { profile [<2, 0, 0>, <3, 0, 0>, <3, 1, 0>, <2, 1, 0>, <2, 0, 0>]  angle 90  segments 180 }");
+    near_by(volume(&s.meshes[0]), 2.0 * PI * 2.5 / 4.0, 1e-3);
+    // it turns like `rotate <0, a, 0>`: +x toward -z
+    assert!(s.meshes[0].positions.iter().any(|p| (v3(*p) - DVec3::new(0.0, 0.0, -3.0)).length() < 1e-6));
+    // smooth spline outlines: a sphere from a half circle, pole normals on the axis
+    let s = ok("let h = spline([<0, -1, 0>, <0.7071, -0.7071, 0>, <1, 0, 0>, <0.7071, 0.7071, 0>, <0, 1, 0>])\nrevolve { profile h  sides 64  segments 128 }");
+    let m = &s.meshes[0];
+    near_by(volume(m), 4.0 / 3.0 * PI, 0.1); // the spline is only nearly a circle
+    for (p, nm) in m.positions.iter().zip(&m.normals) {
+        assert!(v3(*nm).dot(v3(*p).normalize()) > 0.99, "normal {nm:?} at {p:?}");
+    }
+    // an open outline that doesn't close on the axis is just a surface (a bowl)
+    let s = ok("revolve { profile spline([<0.5, 0, 0>, <1, 1, 0>])  caps true  angle 180 }");
+    assert!(!s.meshes[0].triangles.is_empty());
+}
+
+#[test]
+fn loft_skins() {
+    // two equal squares 1 apart: a cube, sharp edges, closed and facing out
+    let sq = "[<-0.5, -0.5, 0>, <0.5, -0.5, 0>, <0.5, 0.5, 0>, <-0.5, 0.5, 0>]";
+    let s = ok(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, {sq}] }}"));
+    let m = &s.meshes[0];
+    near_by(volume(m), 1.0, 1e-9);
+    for n in &m.normals {
+        assert!((v3(*n).abs().max_element() - 1.0).abs() < 1e-6, "sharp: {n:?}");
+    }
+    // square to round: resampled to even points; the middle is in between
+    let s = ok(&format!("loft {{ path [<0, 0, 0>, <0, 0, 2>]  profiles [{sq}, spline([<0.5, 0, 0>, <0, 0.5, 0>, <-0.5, 0, 0>, <0, -0.5, 0>], true)]  sides 32  segments 2 }}"));
+    let m = &s.meshes[0];
+    let vol = volume(m);
+    assert!(vol > 0.75 * 2.0 * 0.78 && vol < 2.0, "{vol}");
+    // the far end is round
+    let far: Vec<DVec3> = m.positions.iter().map(|p| v3(*p)).filter(|p| p.z > 1.999).collect();
+    assert!(far.iter().all(|p| (DVec3::new(p.x, p.y, 0.0).length() - 0.5).abs() < 0.07), "{far:?}"); // a 4-point loop is nearly round
+    // positions: the profile holds steady before its position
+    let s = ok(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, {sq}, [<-1, -1, 0>, <1, -1, 0>, <1, 1, 0>, <-1, 1, 0>]]  positions [0.25, 0.5, 1]  segments 4  caps false }}"));
+    let first: Vec<DVec3> = s.meshes[0].positions.iter().map(|p| v3(*p)).filter(|p| p.z < 0.3).collect();
+    assert!(first.iter().all(|p| (p.x.abs() - 0.5).abs() < 1e-9), "{first:?}");
+    // open profiles make a sheet with no caps
+    let s = ok("loft { path [<0, 0, 0>, <0, 0, 1>]  profiles [spline([<-1, 0, 0>, <1, 0, 0>]), spline([<-1, 0, 0>, <0, 1, 0>, <1, 0, 0>])]  sides 4  segments 3 }");
+    assert_eq!(s.meshes[0].triangles.len(), 3 * 4 * 2);
+    // lofts and revolves merge into meshes and share
+    let s = ok("let r = revolve { profile [<0, 0, 0>, <1, 0, 0>, <0, 1, 0>] }\nmesh { r {}  r { translate <2, 0, 0> } }\nr { translate <5, 0, 0> }\nr {}");
+    assert_eq!(s.meshes.len(), 2);
+}
+
+#[test]
+fn revolve_and_loft_errors() {
+    fails("revolve { angle 90 }", 1, 1, &["needs a `profile`", "distance from the axis"]);
+    fails("revolve { profile [<0, 0, 0>, <-1, 1, 0>] }", 1, 11, &["crosses the Y axis", "x = -1"]);
+    fails("revolve { profile [<0, 0, 0>, <0, 1, 0>] }", 1, 11, &["lies on the Y axis"]);
+    fails("revolve { profile [<1, 0, 0>] }", 1, 11, &["at least 2 different points"]);
+    fails("revolve { profile [<1, 0, 0>, <2, 0, 0>]  angle 400 }", 1, 43, &["at most 360"]);
+    fails("revolve { profile [<1, 0, 0>, <2, 0, 0>]  segments 2 }", 1, 43, &["whole number from 3"]);
+    fails("revolve { profile [<1, 0, 0>, <2, 0, 0>]  path [<0, 0, 0>, <1, 0, 0>] }", 1, 43, &["`path`"]);
+    let sq = "[<0, 0, 0>, <1, 0, 0>, <1, 1, 0>]";
+    fails(&format!("loft {{ profiles [{sq}, {sq}] }}"), 1, 1, &["`loft` needs a `path`"]);
+    fails("loft { path [<0, 0, 0>, <0, 0, 1>] }", 1, 1, &["needs `profiles`"]);
+    fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}] }}"), 1, 37, &["at least 2 profiles", "`sweep`"]);
+    fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, 3] }}"), 1, 37, &["`profiles[1]` must be a list of corners or a spline"]);
+    fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, spline([<0, 0, 0>, <1, 0, 0>])] }}"), 1, 37, &["all be closed"]);
+    fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, {sq}]  positions [0, 0.5, 1] }}"), 1, 118, &["one per profile"]);
+    fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, {sq}]  positions [0.5, 0.2] }}"), 1, 118, &["go up"]);
+    fails(&format!("loft {{ path spline([<0, 0, 0>, <1, 0, 0>, <0, 1, 0>], true)  profiles [{sq}, {sq}] }}"), 1, 8, &["must be open"]);
 }
