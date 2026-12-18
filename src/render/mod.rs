@@ -3,6 +3,7 @@
 
 pub mod blob;
 pub mod bsdf;
+pub mod bvh;
 pub mod denoise;
 pub mod geometry;
 pub mod iso;
@@ -10,6 +11,7 @@ pub mod lights;
 pub mod output;
 pub mod sampling;
 pub mod sky;
+pub mod trimesh;
 pub mod world;
 
 use std::path::Path;

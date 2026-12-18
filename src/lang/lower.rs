@@ -1,6 +1,7 @@
 //! Lowers evaluated blocks into the scene IR, validating every property.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::mem::{discriminant, Discriminant};
 
 use glam::{DMat4, DQuat, DVec3};
@@ -10,7 +11,7 @@ use super::eval::{Block, Item, Value};
 use super::trace::{self, Returns};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -28,6 +29,237 @@ struct Lowerer {
     scene: Scene,
     /// Finds an existing identical material in constant time.
     material_index: HashMap<MaterialKey, usize>,
+    meshes: MeshCache,
+}
+
+/// Makes every copy of the same mesh geometry share one `Scene::meshes`
+/// entry: a mesh's geometry gets an id from its content (its vertices,
+/// triangles, `smooth`, and the ids of the meshes inside it), so copies
+/// (`blade { translate ... }`) and repeated calls of a function with the
+/// same arguments are found without rebuilding anything.
+#[derive(Default)]
+struct MeshCache {
+    /// Content key → geometry id.
+    ids: HashMap<Vec<u64>, u32>,
+    /// Child mesh blocks already keyed. The blocks live as long as the
+    /// lowering (the root holds them), so their addresses are stable.
+    by_block: HashMap<*const Block, u32>,
+    /// Geometry id (without the block's own transforms) → scene mesh.
+    scene_mesh: HashMap<u32, usize>,
+}
+
+/// Properties that define a mesh's geometry.
+const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh"];
+
+/// A mesh being built, in its own space.
+#[derive(Default)]
+struct Geom {
+    positions: Vec<DVec3>,
+    /// Empty, or one per position.
+    normals: Vec<DVec3>,
+    tris: Vec<[u32; 3]>,
+}
+
+impl Geom {
+    /// Append `g` moved by `m`. When one side is smooth and the other flat,
+    /// the flat one's vertices are split per triangle and given its face
+    /// normals, so both keep their look.
+    fn append(&mut self, mut g: Geom, m: &DMat4) {
+        let nm = glam::DMat3::from_mat4(*m).inverse().transpose();
+        for p in &mut g.positions {
+            *p = m.transform_point3(*p);
+        }
+        for n in &mut g.normals {
+            *n = (nm * *n).normalize_or_zero();
+        }
+        if self.normals.is_empty() != g.normals.is_empty() && !(self.tris.is_empty() && self.positions.is_empty()) {
+            if self.normals.is_empty() {
+                self.split_flat();
+            } else {
+                g.split_flat();
+            }
+        }
+        let base = self.positions.len() as u32;
+        self.positions.extend(g.positions);
+        self.normals.extend(g.normals);
+        self.tris.extend(g.tris.iter().map(|t| t.map(|i| i + base)));
+    }
+
+    fn split_flat(&mut self) {
+        let mut out = Geom::default();
+        for t in &self.tris {
+            let [a, b, c] = t.map(|i| self.positions[i as usize]);
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            let base = out.positions.len() as u32;
+            out.positions.extend([a, b, c]);
+            out.normals.extend([n, n, n]);
+            out.tris.push([base, base + 1, base + 2]);
+        }
+        *self = out;
+    }
+
+    /// Area-weighted vertex normals.
+    fn smooth(&mut self) {
+        let mut n = vec![DVec3::ZERO; self.positions.len()];
+        for t in &self.tris {
+            let [a, b, c] = t.map(|i| self.positions[i as usize]);
+            let face = (b - a).cross(c - a);
+            for i in t {
+                n[*i as usize] += face;
+            }
+        }
+        self.normals = n.into_iter().map(|v| v.normalize_or_zero()).collect();
+    }
+}
+
+/// Key words for `MeshCache` content keys.
+fn key_value(k: &mut Vec<u64>, v: &Value, cache: &mut MeshCache) {
+    let bits = |x: f64| (x + 0.0).to_bits();
+    match v {
+        Value::Num(n) => k.extend([1, bits(*n)]),
+        Value::Vec(v) => k.extend([2, bits(v.x), bits(v.y), bits(v.z)]),
+        Value::Bool(b) => k.extend([3, *b as u64]),
+        Value::List(l) => {
+            k.extend([4, l.len() as u64]);
+            for x in l.iter() {
+                key_value(k, x, cache);
+            }
+        }
+        Value::Block(b) if b.kind == "mesh" => k.extend([5, mesh_id(b, true, cache) as u64]),
+        // anything else fails when the mesh is built, which ends lowering
+        _ => k.push(6),
+    }
+}
+
+/// The geometry id of a mesh block, with or without its own transforms
+/// (a mesh inside another is moved by its transforms; a placed one is an
+/// instance, and its transforms aren't part of its geometry).
+fn mesh_id(b: &Rc<Block>, with_transforms: bool, cache: &mut MeshCache) -> u32 {
+    if with_transforms && let Some(&id) = cache.by_block.get(&Rc::as_ptr(b)) {
+        return id;
+    }
+    let id = mesh_id_of(b, with_transforms, cache);
+    if with_transforms {
+        cache.by_block.insert(Rc::as_ptr(b), id);
+    }
+    id
+}
+
+fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
+    let mut k = Vec::new();
+    for it in &b.items {
+        let tag = match MESH_PARAMS.iter().position(|p| *p == it.key) {
+            Some(i) => i as u64,
+            None if with_transforms && TRANSFORMS.contains(&it.key.as_str()) => 100 + TRANSFORMS.iter().position(|p| *p == it.key).unwrap() as u64,
+            None => continue,
+        };
+        k.push(tag);
+        key_value(&mut k, &it.value, cache);
+    }
+    let next = cache.ids.len() as u32;
+    *cache.ids.entry(k).or_insert(next)
+}
+
+/// A vertex index: a whole number from 0 up.
+fn index(it: &Item, x: f64) -> Result<u32, Error> {
+    if x >= 0.0 && x.fract() == 0.0 && x < u32::MAX as f64 {
+        Ok(x as u32)
+    } else {
+        Err(Error::new(it.span, format!("vertex indices must be whole numbers from 0 up, got {x}")))
+    }
+}
+
+/// `<a, b, c>` or `[a, b, c]`.
+fn triangle(it: &Item, v: &Value) -> Result<[u32; 3], Error> {
+    match v {
+        Value::Vec(v) => Ok([index(it, v.x)?, index(it, v.y)?, index(it, v.z)?]),
+        Value::List(l) if l.len() == 3 => {
+            let mut t = [0; 3];
+            for (i, x) in l.iter().enumerate() {
+                match x {
+                    Value::Num(n) => t[i] = index(it, *n)?,
+                    v => return Err(Error::new(it.span, format!("vertex indices must be numbers, got a {}", v.type_name()))),
+                }
+            }
+            Ok(t)
+        }
+        v => Err(Error::new(it.span, format!("a triangle is three vertex indices <a, b, c>, got a {}", v.type_name()))),
+    }
+}
+
+/// Build a mesh block's geometry in its own space (its transforms not
+/// applied), with the meshes inside it merged in.
+fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
+    let mut g = Geom::default();
+    let mut tris: Vec<(&Item, [u32; 3])> = Vec::new();
+    let mut smooth = false;
+    let mut children = Vec::new();
+    for it in &b.items {
+        match it.key.as_str() {
+            "vertex" => g.positions.push(as_vec(it)?),
+            "vertices" => match &it.value {
+                Value::List(l) => {
+                    for (i, v) in l.iter().enumerate() {
+                        match v {
+                            Value::Vec(p) if p.is_finite() => g.positions.push(*p),
+                            Value::Vec(_) => return Err(Error::new(it.span, format!("vertex {i} of `vertices` is infinite or not a number"))),
+                            v => return Err(Error::new(it.span, format!("`vertices` must hold vectors <x, y, z>, but item {i} is a {}", v.type_name()))),
+                        }
+                    }
+                }
+                v => return Err(Error::new(it.span, format!("`vertices` must be a list of vectors, got a {}", v.type_name()))
+                    .hint("`vertices [<0, 0, 0>, <1, 0, 0>, <0, 1, 0>]`, or one at a time: `vertex <0, 0, 0>`")),
+            },
+            "triangle" => tris.push((it, triangle(it, &it.value)?)),
+            "triangles" => match &it.value {
+                Value::List(l) => {
+                    for v in l.iter() {
+                        tris.push((it, triangle(it, v)?));
+                    }
+                }
+                v => return Err(Error::new(it.span, format!("`triangles` must be a list of <a, b, c> index triples, got a {}", v.type_name()))),
+            },
+            "smooth" => {
+                smooth = match &it.value {
+                    Value::Bool(v) => *v,
+                    v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
+                }
+            }
+            "mesh" => match &it.value {
+                Value::Block(c) if c.kind == "mesh" => children.push(c.clone()),
+                _ => return Err(Error::new(it.span, "`mesh` inside `mesh` must be a mesh block")),
+            },
+            _ => {}
+        }
+    }
+    let n = g.positions.len();
+    for (it, t) in &tris {
+        if let Some(&bad) = t.iter().find(|&&i| i as usize >= n) {
+            let msg = match n {
+                0 => format!("a triangle uses vertex {bad}, but this mesh has no vertices"),
+                1 => format!("a triangle uses vertex {bad}, but this mesh has 1 vertex (number 0)"),
+                n => format!("a triangle uses vertex {bad}, but this mesh has {n} vertices (0 to {})", n - 1),
+            };
+            return Err(Error::new(it.span, msg).hint("vertices are numbered from 0, in the order they are given"));
+        }
+        g.tris.push(*t);
+    }
+    if smooth {
+        g.smooth();
+    }
+    for c in children {
+        if let Some(m) = c.items.iter().find(|i| i.key == "material") {
+            return Err(Error::new(m.span, "a mesh inside another mesh can't have its own material")
+                .hint("the whole mesh shares one: move `material` up to the outer `mesh`, or put the meshes in a `union`"));
+        }
+        let child = mesh_geometry(&c)?;
+        g.append(child, &transforms(&c)?);
+    }
+    if g.tris.is_empty() {
+        return Err(Error::new(b.span, "`mesh` has no triangles")
+            .hint("add `vertex <x, y, z>` lines and `triangle <a, b, c>` lines (indices into the vertices, from 0), or put other meshes inside it"));
+    }
+    Ok(g)
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -95,9 +327,11 @@ pub fn lower(root: &Block) -> Result<Scene, Error> {
             sky: Sky::default(),
             lights: vec![],
             materials: vec![],
+            meshes: vec![],
             objects: vec![],
         },
         material_index: HashMap::new(),
+        meshes: MeshCache::default(),
     };
     let mut saw_camera = false;
     let default_mat = l.intern(Material::default());
@@ -147,9 +381,11 @@ pub fn shape_scene(b: &Block) -> Result<Scene, Error> {
             sky: Sky::default(),
             lights: vec![],
             materials: vec![],
+            meshes: vec![],
             objects: vec![],
         },
         material_index: HashMap::new(),
+        meshes: MeshCache::default(),
     };
     let default_mat = l.intern(Material::default());
     let node = l.geometry(b, DMat4::IDENTITY, default_mat)?;
@@ -378,6 +614,27 @@ fn blob_part(b: &Block, world: DMat4) -> Result<BlobPart, Error> {
 }
 
 impl Lowerer {
+    /// A placement of a mesh; its geometry is stored once per distinct mesh.
+    fn mesh(&mut self, b: &Block, world: DMat4, material: usize) -> Result<Node, Error> {
+        let id = mesh_id_of(b, false, &mut self.meshes);
+        let mesh = match self.meshes.scene_mesh.get(&id) {
+            Some(&i) => i,
+            None => {
+                let g = mesh_geometry(b)?;
+                let f = |v: &DVec3| [v.x as f32, v.y as f32, v.z as f32];
+                self.scene.meshes.push(Mesh {
+                    positions: g.positions.iter().map(f).collect(),
+                    normals: g.normals.iter().map(f).collect(),
+                    triangles: g.tris,
+                });
+                let i = self.scene.meshes.len() - 1;
+                self.meshes.scene_mesh.insert(id, i);
+                i
+            }
+        };
+        Ok(Node::Mesh { mesh, transform: world, material })
+    }
+
     fn intern(&mut self, m: Material) -> usize {
         let key = MaterialKey::of(&m);
         if let Some(&i) = self.material_index.get(&key) {
@@ -634,6 +891,7 @@ impl Lowerer {
             "torus" => &["center", "normal", "major", "minor"],
             "blob" => &["reach", "sphere", "cylinder"],
             "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
+            "mesh" => MESH_PARAMS,
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();
@@ -644,6 +902,12 @@ impl Lowerer {
         {
             return Err(Error::new(it.span, format!("a blob can't contain a `{}`", it.key))
                 .hint("blobs are made of `sphere` and `cylinder` blocks; use `union` to combine a blob with other shapes"));
+        }
+        if b.kind == "mesh"
+            && let Some(it) = b.items.iter().find(|i| GEOMETRY.contains(&i.key.as_str()) && !params.contains(&i.key.as_str()))
+        {
+            return Err(Error::new(it.span, format!("a mesh can't contain a `{}`", it.key))
+                .hint("a mesh holds triangles and other meshes; use `union` to combine a mesh with other shapes"));
         }
         check_keys(b, &allowed, csg)?;
 
@@ -671,6 +935,9 @@ impl Lowerer {
         }
         if b.kind == "isosurface" {
             return isosurface(b, world, mat);
+        }
+        if b.kind == "mesh" {
+            return self.mesh(b, world, mat);
         }
 
         if csg {

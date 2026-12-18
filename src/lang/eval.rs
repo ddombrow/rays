@@ -34,8 +34,53 @@ pub enum Value {
 #[derive(Debug, Clone)]
 pub struct Block {
     pub kind: String,
-    pub items: Vec<Item>,
+    pub items: Items,
     pub span: Span,
+}
+
+/// A block's items. A copy (`name { ... }`) shares the original's items
+/// and owns only what it adds, so placing a big block (a mesh of a
+/// thousand blades) many times costs only the new properties each time.
+#[derive(Debug, Clone, Default)]
+pub struct Items {
+    shared: Rc<Vec<Item>>,
+    own: Vec<Item>,
+}
+
+impl Items {
+    pub fn new(items: Vec<Item>) -> Items {
+        Items { shared: Rc::new(items), own: Vec::new() }
+    }
+
+    pub fn iter(&self) -> std::iter::Chain<std::slice::Iter<'_, Item>, std::slice::Iter<'_, Item>> {
+        self.shared.iter().chain(self.own.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.shared.len() + self.own.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// These items followed by `more`, sharing these.
+    fn extended(&self, more: Vec<Item>) -> Items {
+        if self.own.is_empty() {
+            return Items { shared: self.shared.clone(), own: more };
+        }
+        let mut own = self.own.clone();
+        own.extend(more);
+        Items { shared: self.shared.clone(), own }
+    }
+}
+
+impl<'a> IntoIterator for &'a Items {
+    type Item = &'a Item;
+    type IntoIter = std::iter::Chain<std::slice::Iter<'a, Item>, std::slice::Iter<'a, Item>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +118,7 @@ impl Value {
 /// Every block kind the language knows. Lowering validates their contents.
 pub const BLOCK_KINDS: &[&str] = &[
     "camera", "sky", "settings", "point_light", "sun", "sphere_light", "material", "sphere", "box",
-    "cylinder", "cone", "plane", "torus", "blob", "isosurface", "union", "intersection", "difference", "checker",
+    "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "union", "intersection", "difference", "checker",
 ];
 
 pub const BUILTIN_FUNCS: &[&str] = &[
@@ -151,7 +196,7 @@ pub fn eval_program(stmts: &[Stmt], prelude: Env) -> Result<Block, Error> {
     let mut env = prelude.child();
     let mut items = Vec::new();
     ev.body(stmts, &mut env, &mut items)?;
-    Ok(Block { kind: "scene".into(), items, span: Span { line: 1, col: 1 } })
+    Ok(Block { kind: "scene".into(), items: Items::new(items), span: Span { line: 1, col: 1 } })
 }
 
 /// The built-in environment: constants and material presets, themselves
@@ -230,7 +275,7 @@ impl Evaluator {
             ],
             None => vec![item("hit", Value::Bool(false))],
         };
-        Ok(Value::Block(Rc::new(Block { kind: "hit".into(), items, span })))
+        Ok(Value::Block(Rc::new(Block { kind: "hit".into(), items: Items::new(items), span })))
     }
 
     fn body(&mut self, stmts: &[Stmt], env: &mut Env, out: &mut Vec<Item>) -> Result<(), Error> {
@@ -321,12 +366,12 @@ impl Evaluator {
     }
 
     fn block(&mut self, name: &str, body: &[Stmt], span: Span, env: &Env) -> Result<Rc<Block>, Error> {
-        let (kind, mut items) = match env.get(name) {
-            Some(Value::Block(b)) => (b.kind.clone(), b.items.clone()),
+        let (kind, base) = match env.get(name) {
+            Some(Value::Block(b)) => (b.kind.clone(), Some(b)),
             Some(other) => {
                 return Err(Error::new(span, format!("`{name}` is a {}, not a block, so `{name} {{ ... }}` makes no sense", other.type_name())))
             }
-            None if BLOCK_KINDS.contains(&name) => (name.to_string(), Vec::new()),
+            None if BLOCK_KINDS.contains(&name) => (name.to_string(), None),
             None => {
                 let names = env.names();
                 let candidates = BLOCK_KINDS.iter().copied().chain(names.iter().map(|s| s.as_str()));
@@ -343,7 +388,12 @@ impl Evaluator {
             }
         };
         let mut inner = env.child();
-        self.body(body, &mut inner, &mut items)?;
+        let mut more = Vec::new();
+        self.body(body, &mut inner, &mut more)?;
+        let items = match base {
+            Some(b) => b.items.extended(more),
+            None => Items::new(more),
+        };
         Ok(Rc::new(Block { kind, items, span }))
     }
 
@@ -769,7 +819,7 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
             let mk = |key: &str, value: Value| Item { key: key.into(), value, span };
             Value::Block(Rc::new(Block {
                 kind: "checker".into(),
-                items: vec![mk("a", Value::Vec(v(0)?)), mk("b", Value::Vec(v(1)?)), mk("size", Value::Num(size))],
+                items: Items::new(vec![mk("a", Value::Vec(v(0)?)), mk("b", Value::Vec(v(1)?)), mk("size", Value::Num(size))]),
                 span,
             }))
         }

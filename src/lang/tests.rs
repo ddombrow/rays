@@ -409,3 +409,98 @@ fn trace_errors() {
     fails("let h = trace(sphere {}, <5, 5, 5>, <0, -1, 0>)\nsphere { center h.point }", 2, 17, &["the ray missed", "h.hit"]);
     fails("let h = trace(sphere { radius -1 }, <5, 5, 5>, <0, -1, 0>)", 1, 24, &["greater than 0"]);
 }
+
+// ---- meshes --------------------------------------------------------------
+
+const TRI: &str = "vertex <0, 0, 0>  vertex <1, 0, 0>  vertex <0, 1, 0>  triangle <0, 1, 2>";
+
+fn placements(s: &Scene) -> Vec<(usize, DMat4)> {
+    s.objects
+        .iter()
+        .filter_map(|o| match o {
+            Node::Mesh { mesh, transform, .. } => Some((*mesh, *transform)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mesh_lowering() {
+    // one item at a time, or as lists; both kinds of index triple
+    let s = ok(&format!("mesh {{ {TRI} }}\nmesh {{ vertices [<0,0,0>, <1,0,0>, <0,1,0>, <1,1,0>]  triangles [<0,1,2>, [1,3,2]] }}"));
+    assert_eq!(s.meshes.len(), 2);
+    assert_eq!(s.meshes[0].positions, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    assert_eq!(s.meshes[0].triangles, vec![[0, 1, 2]]);
+    assert!(s.meshes[0].normals.is_empty(), "flat unless smooth");
+    assert_eq!(s.meshes[1].triangles, vec![[0, 1, 2], [1, 3, 2]]);
+
+    // smooth: one normal per vertex, facing the counter-clockwise side
+    let s = ok(&format!("mesh {{ {TRI}  smooth true }}"));
+    assert_eq!(s.meshes[0].normals, vec![[0.0, 0.0, 1.0]; 3]);
+
+    // meshes inside a mesh are merged, moved by their own transforms
+    let s = ok(&format!("let t = mesh {{ {TRI} }}\nmesh {{ t {{}}  t {{ translate <5, 0, 0> }}  translate <0, 2, 0> }}"));
+    assert_eq!(s.meshes.len(), 1);
+    let m = &s.meshes[0];
+    assert_eq!(m.positions.len(), 6);
+    assert_eq!(m.positions[4], [6.0, 0.0, 0.0]);
+    assert_eq!(m.triangles, vec![[0, 1, 2], [3, 4, 5]]);
+    // the outer mesh's transforms place it; they aren't baked in
+    assert_eq!(placements(&s)[0].1, DMat4::from_translation(DVec3::new(0.0, 2.0, 0.0)));
+
+    // merging smooth with flat splits the flat part's vertices
+    let s = ok(&format!("let a = mesh {{ {TRI} smooth true }}\nlet b = mesh {{ {TRI} }}\nmesh {{ a {{}} b {{ rotate <90, 0, 0> }} }}"));
+    let m = &s.meshes[0];
+    assert_eq!((m.positions.len(), m.normals.len()), (6, 6));
+    let n = m.normals[4];
+    assert!((n[1] + 1.0).abs() < 1e-6, "rotated flat normal: {n:?}");
+}
+
+#[test]
+fn copies_of_a_mesh_share_its_geometry() {
+    let src = format!(
+        "let t = mesh {{ {TRI} }}
+         for i in 0..50 {{ t {{ translate <i, 0, 0>  material gold }} }}
+         fn tri(s) = mesh {{ vertex <0, 0, 0>  vertex <s, 0, 0>  vertex <0, s, 0>  triangle <0, 1, 2> }}
+         for i in 0..10 {{ tri(1 + i % 2) }}
+         let patch = mesh {{ for i in 0..20 {{ t {{ translate <0, 0, i> }} }} }}
+         for i in 0..30 {{ patch {{ rotate <0, i, 0> }} }}
+         union {{ t {{}} }}"
+    );
+    let s = ok(&src);
+    // t (also the same as tri(1)), tri(2), and the patch
+    assert_eq!(s.meshes.len(), 3, "{:?}", s.meshes.iter().map(|m| m.positions.len()).collect::<Vec<_>>());
+    let p = placements(&s);
+    assert_eq!(p.len(), 50 + 10 + 30);
+    assert!(p[..50].iter().all(|(m, _)| *m == p[0].0));
+    assert_eq!(p[50].0, p[0].0, "tri(1) is the same geometry as t");
+    assert_ne!(p[51].0, p[0].0);
+    assert_eq!(s.meshes[p[60].0].triangles.len(), 20);
+}
+
+#[test]
+fn mesh_errors() {
+    fails("mesh { }", 1, 1, &["has no triangles", "`triangle <a, b, c>`"]);
+    fails("mesh { vertex <0,0,0>  vertex <1,0,0>  triangle <0, 1, 2> }", 1, 40, &["uses vertex 2", "has 2 vertices (0 to 1)", "numbered from 0"]);
+    fails("mesh { triangle <0, 1, 2> }", 1, 8, &["has no vertices"]);
+    fails(&format!("mesh {{ {TRI}  triangle <0, 1.5, 2> }}"), 1, 82, &["whole numbers", "1.5"]);
+    fails(&format!("mesh {{ {TRI}  triangle <0, -1, 2> }}"), 1, 82, &["whole numbers"]);
+    fails(&format!("mesh {{ {TRI}  triangle 3 }}"), 1, 82, &["three vertex indices <a, b, c>"]);
+    fails("mesh { vertex 1 }", 1, 8, &["`vertex` must be a vector"]);
+    fails("mesh { vertices <1, 2, 3> }", 1, 8, &["`vertices` must be a list", "vertex <0, 0, 0>"]);
+    fails("mesh { vertices [<0,0,0>, 2] }", 1, 8, &["item 1 is a number"]);
+    fails(&format!("mesh {{ {TRI}  smooth 1 }}"), 1, 82, &["true or false"]);
+    fails(&format!("mesh {{ {TRI}  sphere {{ }} }}"), 1, 82, &["can't contain a `sphere`", "`union`"]);
+    fails(&format!("let t = mesh {{ {TRI} }}\nmesh {{ t {{ material gold }} }}"), 2, 12, &["can't have its own material"]);
+    fails(&format!("mesh {{ {TRI}  vertexes [] }}"), 1, 82, &["did you mean `vertex`"]);
+    fails(&format!("fn t() = mesh {{ {TRI} }}\nt() {{ translate <1, 0, 0> }}"), 2, 5, &["can't add properties to a call of `t`", "let b = t(...)"]);
+}
+
+#[test]
+fn copies_share_items_but_override_in_order() {
+    let s = ok("let a = sphere { radius 1 }\nlet b = a { radius 2 }\nlet c = b { translate <1, 0, 0> }\nc { radius 3 }\nc {}\nsphere { radius a.radius + b.radius + c.radius }");
+    assert_eq!(transform(&s.objects[0]).x_axis.x, 3.0);
+    assert_eq!(transform(&s.objects[1]).x_axis.x, 2.0);
+    assert_eq!(transform(&s.objects[1]).w_axis.x, 1.0);
+    assert_eq!(transform(&s.objects[2]).x_axis.x, 5.0);
+}

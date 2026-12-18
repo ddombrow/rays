@@ -18,6 +18,10 @@ pub struct Scene {
     pub sky: Sky,
     pub lights: Vec<Light>,
     pub materials: Vec<Material>,
+    /// Triangle meshes, each stored once however many times it is placed
+    /// (`Node::Mesh` refers to them by index).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meshes: Vec<Mesh>,
     pub objects: Vec<Node>,
 }
 
@@ -174,6 +178,17 @@ pub struct BlobPart {
     pub negative: bool,
 }
 
+/// A triangle mesh in its own space. Triangles are counter-clockwise seen
+/// from outside; they render from both sides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>,
+    /// One per position, for smooth shading; empty = flat triangles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normals: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
 /// Canonical shapes, all in their own local space:
 /// - `Sphere`: unit sphere at the origin
 /// - `Cube`: the cube [-1, 1]³
@@ -218,4 +233,6 @@ pub enum Node {
     /// The region where `func(p) < threshold`, inside the box [min, max];
     /// `p` is in the shape's own space, `transform` places it in the world.
     Isosurface { func: Func, threshold: f64, min: DVec3, max: DVec3, transform: DMat4, material: usize },
+    /// One placement of `Scene::meshes[mesh]`.
+    Mesh { mesh: usize, transform: DMat4, material: usize },
 }

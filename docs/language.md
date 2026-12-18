@@ -50,7 +50,10 @@ ball { translate <1, r, 0>  material gold }   // copy and override
 
 Writing `name { ... }` where `name` holds a block makes a copy of that block
 with the new properties appended. Later properties override earlier ones;
-transforms accumulate. A bare `name {}` places an unmodified copy.
+transforms accumulate. A bare `name {}` places an unmodified copy. Copies
+are cheap: they share the original's properties and store only what they
+add. To change what a function returns, name it first: `let b = post(1, 2)`
+then `b { rotate <0, 45, 0> }`.
 
 A block stored in a variable is **not** in the scene until placed.
 
@@ -314,6 +317,70 @@ until rendering, a few things can't depend on it: `if` (use
 `select(cond, a, b)`, or `min`/`max`/`step`), loops, `rand` (use `noise`),
 and the number of `fbm` octaves. The same `fn` called with a plain
 vector, like `rock(<1, 0, 0>)`, just returns a number.
+
+### Triangle meshes: `mesh`
+
+A `mesh` is a surface made of triangles: give its corners with `vertex`,
+then each `triangle` as three indices into them, counting from 0. Loops
+build them:
+
+```
+// a wavy 16 × 16 sheet
+let n = 16
+let sheet = mesh {
+  smooth true
+  for j in 0..n + 1 { for i in 0..n + 1 {
+    let x = i / n * 2 - 1
+    let z = j / n * 2 - 1
+    vertex <x, 0.15 * sin(x * 6) * cos(z * 5), z>
+  } }
+  for j in 0..n { for i in 0..n {
+    let a = j * (n + 1) + i
+    triangle <a, a + n + 1, a + 1>
+    triangle <a + 1, a + n + 1, a + n + 2>
+  } }
+}
+sheet { translate <0, 1, 0>  material gold }
+```
+
+| property | |
+|---|---|
+| `vertex <x, y, z>` | a corner; repeat for each one. They are numbered 0, 1, 2, ... in order |
+| `vertices [<..>, <..>, ...]` | many corners at once (adds to any `vertex` lines) |
+| `triangle <a, b, c>` | a triangle between corners `a`, `b`, `c`; repeat for each one |
+| `triangles [<a, b, c>, ...]` | many triangles at once |
+| `smooth true` | shade with normals averaged at the corners, hiding the facets (default `false`) |
+| `mesh { ... }` | another mesh, merged into this one (see below) |
+
+- Triangles show from both sides, so open surfaces (a leaf, a blade of
+  grass, a sheet) work. Counter-clockwise corners, seen from outside, keep
+  `smooth` normals and CSG the right way round.
+- Indices are counted within the mesh block that has the `vertex` lines.
+- In CSG, a mesh is solid only if it is **closed** (watertight); an open
+  mesh in a `difference` gives wrong results.
+
+**Placing many copies is cheap.** Every copy of a mesh (`sheet { ... }`,
+or a function called again with the same arguments) shares one stored
+mesh; only its transform and material are new. So build big things once
+and place them many times.
+
+**Meshes inside a mesh are merged** into one, each moved by its own
+transforms. That is how to make a patch of grass from a thousand
+different blades, then place the patch a thousand times:
+
+```
+fn blade(len, lean) = mesh { ... }          // a few triangles
+let patch = mesh {
+  for i in 0..1000 {
+    let b = blade(0.2 + 0.1 * rand(i), rand(i, 1))
+    b { rotate <0, 360 * rand(i, 2), 0>  translate <rand(i, 3), 0, rand(i, 4)> }
+  }
+}
+for i in 0..1000 { patch { translate <i % 40, 0, floor(i / 40)> } }   // a million blades
+```
+
+Meshes inside a mesh can't have their own `material`. See
+`examples/prairie.ray` for a full meadow.
 
 ## Materials
 

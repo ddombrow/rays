@@ -3,11 +3,14 @@
 //! CSG is just set operations on those lists. Surfaces are exact (no
 //! tessellation).
 
+use std::sync::Arc;
+
 use glam::{DMat3, DMat4, DVec3};
 use smallvec::SmallVec;
 
 use super::blob::Field;
 use super::iso::Iso;
+use super::trimesh::TriMesh;
 use crate::scene::{CsgOp, Node, Shape};
 
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +99,44 @@ pub enum Solid {
     Csg(Box<Csg>),
     Blob { field: Box<Field>, mat: u32 },
     Iso(Box<Iso>),
+    Mesh(Box<MeshInst>),
+}
+
+/// One placement of a shared mesh.
+pub struct MeshInst {
+    mesh: Arc<TriMesh>,
+    to_local: DMat4,
+    normal_mat: DMat3,
+    bounds: Aabb,
+    mat: u32,
+}
+
+impl MeshInst {
+    #[inline]
+    fn first_hit(&self, ray: &Ray, tmin: f64, tmax: f64) -> Option<Surf> {
+        let o = self.to_local.transform_point3(ray.o);
+        let d = self.to_local.transform_vector3(ray.d);
+        let (t, n) = self.mesh.first_hit(o, d, tmin, tmax)?;
+        Some(self.surf(t, n))
+    }
+
+    #[inline]
+    fn surf(&self, t: f64, n: DVec3) -> Surf {
+        Surf { t, n: (self.normal_mat * n).normalize_or(DVec3::Y), mat: self.mat, light: NO_LIGHT }
+    }
+
+    /// Pairs up the crossings: right for closed meshes, which are the only
+    /// ones CSG makes sense for.
+    fn segs(&self, ray: &Ray, out: &mut Segs) {
+        let o = self.to_local.transform_point3(ray.o);
+        let d = self.to_local.transform_vector3(ray.d);
+        let hits = self.mesh.line_hits(o, d);
+        for [(t0, n0), (t1, n1)] in hits.as_chunks::<2>().0 {
+            if t1 > t0 {
+                out.push(Seg { enter: self.surf(*t0, *n0), exit: self.surf(*t1, *n1) });
+            }
+        }
+    }
 }
 
 pub struct Csg {
@@ -118,7 +159,8 @@ fn ls(t0: f64, n0: DVec3, t1: f64, n1: DVec3) -> LSeg {
 }
 
 impl Solid {
-    pub fn build(node: &Node) -> Solid {
+    /// `meshes` are the scene's meshes, built (once) for rendering.
+    pub fn build(node: &Node, meshes: &[Arc<TriMesh>]) -> Solid {
         match node {
             Node::Primitive { shape, transform, material, light } => {
                 let to_local = transform.inverse();
@@ -131,7 +173,7 @@ impl Solid {
                 })
             }
             Node::Csg { op, children } => {
-                let kids: Vec<Solid> = children.iter().map(Solid::build).collect();
+                let kids: Vec<Solid> = children.iter().map(|c| Solid::build(c, meshes)).collect();
                 let kid_bounds = kids.iter().map(|k| k.bounds()).collect();
                 Solid::Csg(Box::new(Csg { op: *op, kids, kid_bounds }))
             }
@@ -140,6 +182,17 @@ impl Solid {
             }
             Node::Isosurface { func, threshold, min, max, transform, material } => {
                 Solid::Iso(Box::new(Iso::new(func, *threshold, *min, *max, transform, *material as u32)))
+            }
+            Node::Mesh { mesh, transform, material } => {
+                let mesh = meshes[*mesh].clone();
+                let to_local = transform.inverse();
+                Solid::Mesh(Box::new(MeshInst {
+                    bounds: mesh.bounds.transformed(transform),
+                    mesh,
+                    to_local,
+                    normal_mat: DMat3::from_mat4(to_local).transpose(),
+                    mat: *material as u32,
+                }))
             }
         }
     }
@@ -165,6 +218,7 @@ impl Solid {
             }
             Solid::Blob { field, .. } => Some(field.bounds),
             Solid::Iso(iso) => Some(iso.bounds),
+            Solid::Mesh(m) => Some(m.bounds),
             Solid::Csg(c) => {
                 let bs = &c.kid_bounds;
                 match c.op {
@@ -200,6 +254,7 @@ impl Solid {
             }
             Solid::Blob { field, mat } => field.segs(ray, tmin, tmax, *mat, out),
             Solid::Iso(iso) => iso.segs(ray, tmin, tmax, out),
+            Solid::Mesh(m) => m.segs(ray, out),
             Solid::Csg(c) => {
                 let misses = |i: usize| matches!(c.kid_bounds[i], Some(b) if b.hit(ray.o, inv_d, tmin, tmax).is_none());
                 let mut acc = Segs::new();
@@ -250,6 +305,9 @@ impl Solid {
         }
         if let Solid::Iso(iso) = self {
             return iso.first_hit(ray, tmin, tmax);
+        }
+        if let Solid::Mesh(m) = self {
+            return m.first_hit(ray, tmin, tmax);
         }
         let mut segs = Segs::new();
         self.segs(ray, inv_d, tmin, tmax, &mut segs);

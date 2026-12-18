@@ -164,6 +164,10 @@ impl Parser {
                 // `key (expr)` with a space is a property.
                 if self.peek_next_adjacent_paren(&name) {
                     let value = self.expr()?;
+                    if self.peek() == &Tok::LBrace {
+                        return Err(Error::new(self.span(), format!("can't add properties to a call of `{name}` directly"))
+                            .hint(format!("name the result first: `let b = {name}(...)`, then `b {{ ... }}`")));
+                    }
                     return Ok(Stmt::Emit { value, span });
                 }
                 self.next();

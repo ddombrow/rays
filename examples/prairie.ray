@@ -1,0 +1,118 @@
+// A prairie: millions of blades of grass from a few meshes.
+//
+// After Gilles Tran's MakeGrass macros for POV-Ray (MakeBlade,
+// MakeGrassPatch, MakePrairie; http://www.oyonale.com, CC-BY 2.0):
+// a blade is a bent strip, a patch is a mesh of many blades, and the
+// prairie places copies of a few patches. Each patch is stored once.
+
+settings { width 1280 height 720 samples 128 }
+
+// rolling ground, as a height for any (x, z), with hills far away
+fn ground(x, z) = 0.9 * fbm(<x * 0.05, 0, z * 0.05>, 4)
+  + smoothstep(25, 90, z) * 14 * (0.5 + fbm(<x * 0.012, 3, z * 0.012>, 3))
+
+let eye = <0, ground(0, -1) + 0.42, -1>
+camera { position eye  look_at <0.6, ground(0.6, 9) + 0.25, 9>  fov 42  aperture 0.004  focus_distance 3 }
+sun { elevation 14  azimuth 245  strength 5  color #ffe2b8  angle 2 }
+sky { zenith #3f6db5  horizon #f2dcc0  ground #5a4a30 }
+
+// The ground: a smooth mesh over a grid, heights from `ground`.
+let n = 160
+let x0 = -160
+let x1 = 160
+let z0 = -4
+let z1 = 260
+let terrain = mesh {
+  smooth true
+  for j in 0..n + 1 { for i in 0..n + 1 {
+    let x = x0 + (x1 - x0) * i / n
+    let z = z0 + (z1 - z0) * j / n
+    vertex <x, ground(x, z), z>
+  } }
+  for j in 0..n { for i in 0..n {
+    let a = j * (n + 1) + i
+    triangle <a, a + n + 1, a + 1>
+    triangle <a + 1, a + n + 1, a + n + 2>
+  } }
+}
+
+// One blade (MakeBlade): a strip of `seg` segments that bends toward
+// `bend`; a higher `power` bends it later, near the tip.
+fn blade(len, w0, w1, bend, power, seg) = mesh {
+  smooth true
+  let step = len / seg
+  let p = normalize(<0, 1, 0.3>) * step
+  vertex <-w0, 0, 0>
+  vertex <w0, 0, 0>
+  for i in 1..seg + 1 {
+    let t = i / seg
+    set p = p + step * normalize(normalize(p) + bend * pow(t, power))
+    let w = w0 + t * (w1 - w0)
+    vertex p - <w, 0, 0>
+    vertex p + <w, 0, 0>
+  }
+  for i in 0..seg {
+    let q = 2 * i
+    triangle <q, q + 1, q + 3>
+    triangle <q, q + 3, q + 2>
+  }
+}
+
+// A patch (MakeGrassPatch): count × count blades on a jittered grid,
+// each turned, scaled and bent at random. One mesh.
+fn patch(seed, size, count) = mesh {
+  for j in 0..count { for i in 0..count {
+    let k = seed * 100000 + j * count + i
+    let s = 0.6 + 0.8 * rand(k, 1)
+    let b = blade(0.24 * s, 0.0045 * s, 0.0008, <rand(k, 6) - 0.5, -1, 2> * (0.5 + rand(k, 2)), 3, 6)
+    b {
+      rotate <0, 360 * rand(k, 3), 0>
+      translate <(i + rand(k, 4)) / count * size - size / 2, 0, (j + rand(k, 5)) / count * size - size / 2>
+    }
+  } }
+}
+
+// Grass color: patches of greener and drier grass, darker near the
+// roots. `ground` runs here at render time, inside a runtime function.
+fn grass_color(p) = mix(
+  mix(rgb(0.30, 0.42, 0.12), rgb(0.62, 0.58, 0.25), smoothstep(-0.2, 0.45, fbm(p * 0.25, 3))),
+  rgb(0.10, 0.16, 0.04),
+  1 - smoothstep(0, 0.15, p.y - ground(p.x, p.z)))
+let grass = material { color grass_color  roughness 0.55 }
+
+// far away, the ground itself stands in for the grass
+fn far_color(p) = 0.7 * mix(rgb(0.30, 0.42, 0.12), rgb(0.62, 0.58, 0.25), smoothstep(-0.2, 0.45, fbm(p * 0.25, 3)))
+terrain { material { color far_color  roughness 1 } }
+
+let size = 0.5
+let patches = [patch(1, size, 36), patch(2, size, 36), patch(3, size, 36), patch(4, size, 36)]
+
+// The prairie (MakePrairie): rows of patches that widen with distance,
+// each dropped onto the ground.
+for row in 0..90 {
+  let z = row * size
+  let half = 3 + floor(row * 0.8)
+  for col in -half..half + 1 {
+    let k = row * 1000 + col
+    let x = col * size
+    let h = trace(terrain, <x, 50, z>, <0, -1, 0>)
+    if h.hit {
+      let p = patches[floor(rand(k, 7) * 4)]
+      p { rotate <0, 90 * floor(rand(k, 8) * 4), 0>  translate h.point - <0, 0.01, 0>  material grass }
+    }
+  }
+}
+
+// a few poppies
+let stem = material { color #3d5a1a  roughness 0.6 }
+let petal = material { color #c8200e  roughness 0.45 }
+for i in 0..120 {
+  let x = (rand(i, 20) - 0.5) * (4 + rand(i, 21) * 20)
+  let z = 1 + rand(i, 21) * 30
+  let h = trace(terrain, <x, 50, z>, <0, -1, 0>)
+  if h.hit {
+    let top = h.point + <0.02 * (rand(i, 22) - 0.5), 0.3 + 0.15 * rand(i, 23), 0>
+    cylinder { from h.point  to top  radius 0.0025  material stem }
+    sphere { radius 0.028  scale <1, 0.55, 1>  translate top  material petal }
+  }
+}

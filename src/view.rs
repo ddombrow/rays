@@ -27,6 +27,7 @@ fn v3(v: DVec3) -> Vec3 {
 /// Everything drawn for one version of the scene.
 struct Built {
     models: Vec<Gm<Mesh, PhysicalMaterial>>,
+    instanced: Vec<Gm<InstancedMesh, PhysicalMaterial>>,
     suns: Vec<DirectionalLight>,
     points: Vec<PointLight>,
     ambient: AmbientLight,
@@ -39,24 +40,32 @@ fn build(context: &Context, scene: &Scene) -> Built {
     let detail = Detail::default();
     let parts = mesh_scene(scene, &detail);
     let mut models = Vec::new();
+    let mut instanced = Vec::new();
     let mut casters = Vec::new(); // indices of models that cast shadows
+    let mut instanced_casters = Vec::new();
     let mut triangles = 0;
     for part in &parts {
         if part.indices.is_empty() {
             continue;
         }
-        triangles += part.indices.len() / 3;
-        let cpu = CpuMesh {
+        triangles += part.indices.len() / 3 * part.instances.len().max(1);
+        let mut cpu = CpuMesh {
             positions: Positions::F32(part.positions.iter().map(|p| vec3(p[0], p[1], p[2])).collect()),
             indices: Indices::U32(part.indices.clone()),
             normals: Some(part.normals.iter().map(|n| vec3(n[0], n[1], n[2])).collect()),
             ..Default::default()
         };
         let m = &scene.materials[part.material];
-        let mut cpu = cpu;
+        let mut instance_colors = None;
         let base = match &m.color {
             ColorSource::Solid { color } => *color,
             ColorSource::Checker { a, b, .. } => (*a + *b) * 0.5,
+            ColorSource::Function { .. } if !part.instances.is_empty() => {
+                // one color per instance, taken at its origin
+                let at = |t: &glam::DMat4| linear_to_srgb8(m.color.at(t.w_axis.truncate()), 255);
+                instance_colors = Some(part.instances.iter().map(at).collect());
+                DVec3::ONE
+            }
             ColorSource::Function { .. } => {
                 // per-vertex colors show the pattern, at mesh resolution
                 let colors = part.positions.iter().map(|p| {
@@ -77,11 +86,27 @@ fn build(context: &Context, scene: &Scene) -> Built {
             emissive: linear_to_srgb8(m.emission, 255),
             ..Default::default()
         };
-        let material = if glass {
+        let mut material = if glass {
             PhysicalMaterial::new_transparent(context, &cpu_mat)
         } else {
             PhysicalMaterial::new_opaque(context, &cpu_mat)
         };
+        if !part.instances.is_empty() {
+            // meshes may be open (a blade of grass): show both sides
+            material.render_states.cull = Cull::None;
+            let f = |t: &glam::DMat4| Mat4::from_cols(
+                t.x_axis.as_vec4().to_array().into(),
+                t.y_axis.as_vec4().to_array().into(),
+                t.z_axis.as_vec4().to_array().into(),
+                t.w_axis.as_vec4().to_array().into(),
+            );
+            let instances = Instances { transformations: part.instances.iter().map(f).collect(), texture_transformations: None, colors: instance_colors };
+            if !glass {
+                instanced_casters.push(instanced.len());
+            }
+            instanced.push(Gm::new(InstancedMesh::new(context, &instances, &cpu), material));
+            continue;
+        }
         // The stand-in for an infinite plane is huge; it would blur every
         // shadow map, so it only receives shadows.
         let big = part
@@ -100,9 +125,13 @@ fn build(context: &Context, scene: &Scene) -> Built {
         match *l {
             SceneLight::Sun { direction, color, strength, .. } => {
                 let mut sun = DirectionalLight::new(context, strength as f32, linear_to_srgb8(color, 255), v3(-direction));
-                let caster_models: Vec<&Gm<Mesh, PhysicalMaterial>> = casters.iter().map(|&i| &models[i]).collect();
+                let caster_models: Vec<&dyn Geometry> = casters
+                    .iter()
+                    .map(|&i| &models[i].geometry as &dyn Geometry)
+                    .chain(instanced_casters.iter().map(|&i| &instanced[i].geometry as &dyn Geometry))
+                    .collect();
                 if !caster_models.is_empty() {
-                    if let Err(e) = sun.generate_shadow_map(2048, caster_models.iter().map(|m| &m.geometry)) {
+                    if let Err(e) = sun.generate_shadow_map(2048, caster_models.iter().copied()) {
                         eprintln!("warning: no sun shadows: {e}");
                     }
                 }
@@ -129,7 +158,7 @@ fn build(context: &Context, scene: &Scene) -> Built {
     let intensity = sky.max_element().max(1e-6);
     let ambient = AmbientLight::new(context, intensity as f32, linear_to_srgb8(sky / intensity, 255));
 
-    Built { models, suns, points, ambient, background, camera: scene.camera.clone(), triangles }
+    Built { models, instanced, suns, points, ambient, background, camera: scene.camera.clone(), triangles }
 }
 
 fn load(path: &Path) -> Result<Scene, String> {
@@ -164,6 +193,7 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
         sky: Default::default(),
         lights: vec![],
         materials: vec![],
+        meshes: vec![],
         objects: vec![],
     };
     let mut built = match load(&path) {
@@ -246,7 +276,11 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
                 1.0,
                 1.0,
             ))
-            .render(&camera, &built.models, &lights);
+            .render(
+                &camera,
+                built.models.iter().map(|m| m as &dyn Object).chain(built.instanced.iter().map(|m| m as &dyn Object)),
+                &lights,
+            );
 
         frames += 1;
         if let Some(out) = &screenshot {

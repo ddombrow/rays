@@ -3,7 +3,7 @@
 A scene description language in the spirit of [POV-Ray](https://www.povray.org/),
 and a CPU path tracer to render it, written in Rust. It is designed so that
 people *and* AI models can write scenes, render them, look at the result and
-iterate: exact solids and CSG instead of meshes, physically based materials,
+iterate: exact solids and CSG (and meshes where you want them), physically based materials,
 and error messages that point at the problem and suggest the fix.
 
 ![CSG, glass and metal](docs/images/showcase.png)
@@ -45,6 +45,11 @@ difference {
   rocks onto any shape, and `set` carries state through loops for random
   walks like MadPipe's pipes. See `examples/snow.ray` and
   `examples/pipes.ray`.
+- **Triangle meshes with instancing:** `mesh { vertex ... triangle ... }`,
+  built with loops, with smooth shading. Every copy of a mesh shares one
+  stored copy, and meshes merge into bigger meshes, so a prairie of
+  millions of grass blades (after Gilles Tran's MakeGrass) compiles in a
+  second and fits in about 120 MB. See `examples/prairie.ray`.
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -62,6 +67,8 @@ difference {
 ![Snow dropped onto rocks and a log with trace](docs/images/snow.png)
 
 ![Random-walk pipes after Gilles Tran's MadPipe](docs/images/pipes.png)
+
+![A prairie of mesh grass after Gilles Tran's MakeGrass](docs/images/prairie.png)
 
 ## Getting started
 
@@ -85,8 +92,8 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 
 1. ✅ Language, scene IR, exact primitives and ray-CSG, path tracer, CLI
 2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
-3. Polygon-mesh modeling with semantic selectors (`top face`, not vertex 417)
-   and subdivision surfaces
+3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
+   semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Spline patches and NURBS, with loft, revolve and sweep builders
 5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
 

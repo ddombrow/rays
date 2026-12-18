@@ -2,11 +2,13 @@
 //! interactive viewer and, later, mesh export. The path tracer never uses
 //! this: it intersects the exact shapes.
 
+use std::collections::HashMap;
+
 use glam::{DMat4, DVec3};
-use manifold3d::{CrossSection, Manifold};
+use manifold3d::{CrossSection, Manifold, MeshGL};
 
 use crate::render::blob::Field;
-use crate::scene::{BlobPart, CsgOp, Func, Node, Scene, Shape};
+use crate::scene::{BlobPart, CsgOp, Func, Mesh, Node, Scene, Shape};
 
 /// Triangles of one object that share a material.
 pub struct MeshPart {
@@ -16,6 +18,9 @@ pub struct MeshPart {
     pub material: usize,
     /// Index of the top-level object this came from.
     pub object: usize,
+    /// Placements of these triangles, which are then in the mesh's own
+    /// space; empty = drawn once, already in world space.
+    pub instances: Vec<DMat4>,
 }
 
 pub struct Detail {
@@ -75,8 +80,49 @@ fn isosurface(func: &Func, threshold: f64, lo: DVec3, hi: DVec3) -> Manifold {
     Manifold::from_sdf(f, ((lo - pad).to_array(), (hi + pad).to_array()), edge, 0.0, edge * 0.01)
 }
 
+/// A scene mesh as drawable triangles: its own normals if it has them,
+/// otherwise split into flat-shaded triangles.
+fn mesh_triangles(m: &Mesh) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+    if !m.normals.is_empty() {
+        return (m.positions.clone(), m.normals.clone(), m.triangles.iter().flatten().copied().collect());
+    }
+    let (mut p, mut n, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+    for t in &m.triangles {
+        let [a, b, c] = t.map(|i| {
+            let v = m.positions[i as usize];
+            DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64)
+        });
+        let f = (b - a).cross(c - a).normalize_or_zero();
+        for v in [a, b, c] {
+            idx.push(p.len() as u32);
+            p.push([v.x as f32, v.y as f32, v.z as f32]);
+            n.push([f.x as f32, f.y as f32, f.z as f32]);
+        }
+    }
+    (p, n, idx)
+}
+
+/// True if `node` is only mesh placements (perhaps in unions), which are
+/// drawn as GPU instances instead of going through Manifold.
+fn only_instances(node: &Node) -> bool {
+    match node {
+        Node::Mesh { .. } => true,
+        Node::Csg { op: CsgOp::Union, children } => children.iter().all(only_instances),
+        _ => false,
+    }
+}
+
+fn collect_instances(node: &Node, out: &mut Vec<(usize, usize, DMat4)>) {
+    match node {
+        Node::Mesh { mesh, transform, material } => out.push((*mesh, *material, *transform)),
+        Node::Csg { children, .. } => children.iter().for_each(|c| collect_instances(c, out)),
+        _ => {}
+    }
+}
+
 struct Mesher<'a> {
     detail: &'a Detail,
+    meshes: &'a [Mesh],
     /// Manifold original ID → material index.
     id_material: Vec<(u32, usize)>,
 }
@@ -118,6 +164,18 @@ impl Mesher<'_> {
                 let m = isosurface(func, *threshold, *min, *max).transform(&affine(transform));
                 self.tag(m, *material)
             }
+            Node::Mesh { mesh, transform, material } => {
+                // only closed meshes can take part in CSG; others vanish
+                let m = &self.meshes[*mesh];
+                let props: Vec<f32> = m.positions.iter().flatten().copied().collect();
+                let idx: Vec<u32> = m.triangles.iter().flatten().copied().collect();
+                let solid = MeshGL::new(&props, 3, &idx)
+                    .ok()
+                    .and_then(|gl| Manifold::from_meshgl(&gl).ok())
+                    .unwrap_or_else(Manifold::empty)
+                    .transform(&affine(transform));
+                self.tag(solid, *material)
+            }
             Node::Csg { op, children } => {
                 let kids: Vec<Manifold> = children.iter().map(|c| self.node(c)).collect();
                 match op {
@@ -133,9 +191,24 @@ impl Mesher<'_> {
 /// Mesh every object in the scene: one part per (object, material).
 pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
     let mut parts: Vec<MeshPart> = Vec::new();
+    // (mesh, material) → part holding its instances
+    let mut instanced: HashMap<(usize, usize), usize> = HashMap::new();
     for (oi, obj) in scene.objects.iter().enumerate() {
+        if only_instances(obj) {
+            let mut found = Vec::new();
+            collect_instances(obj, &mut found);
+            for (mesh, material, transform) in found {
+                let i = *instanced.entry((mesh, material)).or_insert_with(|| {
+                    let (positions, normals, indices) = mesh_triangles(&scene.meshes[mesh]);
+                    parts.push(MeshPart { positions, normals, indices, material, object: oi, instances: vec![] });
+                    parts.len() - 1
+                });
+                parts[i].instances.push(transform);
+            }
+            continue;
+        }
         let first = parts.len();
-        let mut mesher = Mesher { detail, id_material: Vec::new() };
+        let mut mesher = Mesher { detail, meshes: &scene.meshes, id_material: Vec::new() };
         let solid = mesher.node(obj);
         if solid.is_empty() {
             continue;
@@ -156,10 +229,10 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
                 .map(|(_, m)| *m)
                 .unwrap_or(0);
             let (t0, t1) = (run_index[run] as usize, run_index[run + 1] as usize);
-            let part = match parts[first..].iter().position(|p| p.material == material) {
+            let part = match parts[first..].iter().position(|p| p.material == material && p.instances.is_empty()) {
                 Some(i) => &mut parts[first + i],
                 None => {
-                    parts.push(MeshPart { positions: vec![], normals: vec![], indices: vec![], material, object: oi });
+                    parts.push(MeshPart { positions: vec![], normals: vec![], indices: vec![], material, object: oi, instances: vec![] });
                     parts.last_mut().unwrap()
                 }
             };
@@ -243,6 +316,34 @@ mod tests {
         for p in &wall.positions {
             let r = (p[0] * p[0] + p[2] * p[2]).sqrt();
             assert!((r - 0.5).abs() < 0.01, "hole wall vertex at radius {r}");
+        }
+    }
+
+    #[test]
+    fn mesh_placements_become_instances_and_closed_meshes_do_csg() {
+        let src = r#"
+            let cube = mesh {
+              vertices [<-1,-1,-1>, <1,-1,-1>, <-1,1,-1>, <1,1,-1>, <-1,-1,1>, <1,-1,1>, <-1,1,1>, <1,1,1>]
+              triangles [<0,4,6>, <0,6,2>, <1,3,7>, <1,7,5>, <0,1,5>, <0,5,4>, <2,6,7>, <2,7,3>, <0,2,3>, <0,3,1>, <4,5,7>, <4,7,6>]
+            }
+            cube { translate <3, 0, 0> }
+            union { cube { translate <6, 0, 0> } cube { translate <9, 0, 0> } }
+            difference { cube { } sphere { radius 1.2 } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let parts = mesh_scene(&scene, &Detail::default());
+        let inst: Vec<&MeshPart> = parts.iter().filter(|p| !p.instances.is_empty()).collect();
+        assert_eq!(inst.len(), 1, "one part for the three placements");
+        assert_eq!(inst[0].instances.len(), 3);
+        assert_eq!(inst[0].indices.len(), 36, "flat: 12 triangles, split per face");
+        // the cube minus a ball leaves its eight corners
+        let csg: Vec<&MeshPart> = parts.iter().filter(|p| p.instances.is_empty()).collect();
+        assert!(!csg.is_empty() && csg.iter().all(|p| !p.indices.is_empty()));
+        for p in &csg {
+            for v in &p.positions {
+                let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                assert!(r > 1.19 && v.iter().all(|c| c.abs() <= 1.0001), "vertex {v:?}");
+            }
         }
     }
 }

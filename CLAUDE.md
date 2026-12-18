@@ -21,8 +21,11 @@ the result and iterate.
   intersection returning *segments*, so CSG is set operations on segment
   lists (POV-Ray's approach). `blob.rs` metaballs, also exact segments.
   `iso.rs` isosurfaces: interval-arithmetic search, then false position.
+  `trimesh.rs` triangle meshes: one BVH per mesh, shared by every
+  placement (`Node::Mesh` → `scene.meshes[i]`); rays move into mesh space.
+  `bvh.rs` binned-SAH BVH used by the world and by meshes.
   `bsdf.rs` material model, `lights.rs` NEE,
-  `world.rs` BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
+  `world.rs` top-level BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
 - `src/render/denoise.rs` — OIDN denoising with prefiltered albedo/normal
   guides; `radiance()` records the guides (through mirrors and clear glass).
 - `scripts/fetch-oidn.sh` + `.cargo/config.toml` (`OIDN_DIR`) + `build.rs`
@@ -101,8 +104,9 @@ lighting and materials before calling a scene done.
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
 2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`). Next for isosurfaces: speed (mean-value / derivative intervals), patterns for roughness and other properties.
-3. Meshes with instancing (one mesh, many transforms: MakeGrass-style
-   prairies), then poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
+3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
+   content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
+   Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
 4. Spline patches and NURBS (truck), with high-level builders (loft, revolve, sweep).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
 
