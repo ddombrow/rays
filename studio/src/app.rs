@@ -319,6 +319,24 @@ async fn image(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
     })
 }
 
+/// The last full render saved next to a scene (`scene.png`), if any: what
+/// the render pane shows when a file is opened.
+#[route(GET "/api/saved.png")]
+async fn saved(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
+    let studio = context::<Studio>(cx);
+    let query = query_params::<EditQuery>(cx)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let png = query.file.as_deref().and_then(|f| studio.ws.resolve(f).ok()).and_then(|p| std::fs::read(p.with_extension("png")).ok());
+    Ok(match png {
+        Some(png) => {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            (StatusCode::OK, headers, png)
+        }
+        None => (StatusCode::NOT_FOUND, headers, b"no saved render".to_vec()),
+    })
+}
+
 /// Render status as server-sent events: one now, then one per change, at
 /// most ten a second.
 #[route(GET "/api/events")]

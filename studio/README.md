@@ -33,6 +33,11 @@ sharpens pass by pass, many times faster. Curved shapes are traced as fine
 meshes there; untick it for the exact CPU renderer, which fills in row by
 row. Without a usable GPU, renders fall back to the CPU and the log says why.
 
+The render pane belongs to the open file: switching files shows that
+file's last saved render (`scene.png`), if there is one. A render of another
+file carries on in the background; the status line says which, and Stop
+stops it.
+
 Click the image to toggle 1:1 pixels. Drag the bar left of the render pane to resize it.
 
 Built with [Topcoat](https://github.com/tokio-rs/topcoat). `src/app.rs` has the page

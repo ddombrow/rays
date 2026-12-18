@@ -283,6 +283,24 @@ function loadImage() {
 
 image.addEventListener("click", () => image.classList.toggle("actual"));
 
+// The pane shows this file's renders only; until there is one, the last
+// render saved next to the scene (`scene.png`), if any.
+let savedShown = false;
+const savedImage = new Image();
+savedImage.onload = () => {
+  if (wantedFrame > 0) return; // this file has a live render: show that
+  image.src = savedImage.src;
+  image.hidden = false;
+  $("placeholder").hidden = true;
+  savedShown = true;
+  if (!rendering) $("render-status").textContent = "last saved render";
+  const dl = $("download");
+  dl.hidden = false;
+  dl.href = savedImage.src;
+  dl.download = file.split("/").pop().replace(/\.ray$/, ".png");
+};
+savedImage.src = `/api/saved.png?file=${encodeURIComponent(file)}&t=${Date.now()}`;
+
 const events = new EventSource("/api/events");
 events.addEventListener("status", (e) => {
   const s = JSON.parse(e.data);
@@ -290,21 +308,27 @@ events.addEventListener("status", (e) => {
   $("stop").hidden = !rendering;
   $("busy").hidden = !rendering;
   const percent = s.total ? (100 * s.done) / s.total : 0;
-  $("progress").value = percent;
+  $("progress").value = rendering ? percent : 0;
   const what = s.state === "denoising" ? "denoising" : s.state === "rendering" ? `${Math.round(percent)}%` : s.state;
   const on = s.device ? ` · ${s.device}` : "";
-  $("render-status").textContent = s.state === "idle" ? "" : `${what} · ${s.width}×${s.height}${on} · ${s.seconds.toFixed(1)}s`;
-  if (s.state !== "idle") {
+  const ours = s.state !== "idle" && s.file === file;
+  if (ours) {
+    $("render-status").textContent = `${what} · ${s.width}×${s.height}${on} · ${s.seconds.toFixed(1)}s`;
     wantedFrame = s.frame;
     loadImage();
     const dl = $("download");
     dl.hidden = rendering;
     dl.href = "/api/image.png";
     dl.download = (s.file ?? "render.ray").split("/").pop().replace(/\.ray$/, ".png");
+  } else if (rendering) {
+    // another scene renders in the background; Stop still stops it
+    $("render-status").textContent = `${what} · rendering ${s.file ?? "another scene"}${on}`;
+  } else {
+    $("render-status").textContent = savedShown ? "last saved render" : "";
   }
   // report each job's end once (not the one already finished when the page loaded)
   const ended = ["done", "stopped", "failed"].includes(s.state);
-  if (ended && s.job === lastJob && lastState !== s.state) {
+  if (ours && ended && s.job === lastJob && lastState !== s.state) {
     const kind = s.state === "done" ? "ok" : s.state === "failed" ? "error" : "";
     log(kind, `${s.state} in ${s.seconds.toFixed(1)}s${s.message ? ": " + s.message : ""}`);
   }

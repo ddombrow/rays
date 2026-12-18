@@ -107,11 +107,12 @@ impl Renders {
             j.cancel.store(true, Ordering::Relaxed);
             let id = j.status.job + 1;
             let frame = j.status.frame + 1;
-            j.status = Status { job: id, state: State::Rendering, file, width: w, height: h, done: 0, total: h, device: String::new(), seconds: 0.0, frame, message: String::new() };
-            // keep the old picture under the new one while it fills in
-            if j.pixels.len() != (w * h) as usize {
+            // keep the old picture under the new one while it fills in,
+            // if it is of the same scene
+            if j.pixels.len() != (w * h) as usize || j.status.file != file {
                 j.pixels = vec![DVec3::splat(0.02); (w * h) as usize];
             }
+            j.status = Status { job: id, state: State::Rendering, file, width: w, height: h, done: 0, total: h, device: String::new(), seconds: 0.0, frame, message: String::new() };
             j.exposure = scene.settings.exposure;
             j.started = Instant::now();
             j.cancel = cancel.clone();
