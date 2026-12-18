@@ -18,7 +18,7 @@ let rendering = false;
 
 const BLOCKS = new Set(names.blocks);
 const FUNCS = new Set(names.functions);
-const KEYWORDS = new Set(["let", "fn", "for", "in", "if", "else"]);
+const KEYWORDS = new Set(["let", "set", "fn", "for", "in", "if", "else"]);
 const CONSTS = new Set(["true", "false", "pi"]);
 const TOKEN =
   /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?)|(#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b)|(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+)|([A-Za-z_]\w*)/g;

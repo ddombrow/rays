@@ -2,6 +2,7 @@
 //! `key value` items. Variables, loops, functions and arithmetic are fully
 //! resolved here; `lower.rs` then turns blocks into the scene IR.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -78,43 +79,64 @@ pub const BLOCK_KINDS: &[&str] = &[
 pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
-    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "select", "step",
+    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "select", "step", "trace",
 ];
 
-/// Lexically scoped variables. Cheap to clone (scopes are shared).
+/// Lexically scoped variables: a stack of frames shared with child scopes,
+/// so `set` in a loop body changes the variable where it was declared.
+/// Functions capture their defining scope by reference.
 #[derive(Debug, Clone, Default)]
 pub struct Env {
-    scopes: Vec<Rc<HashMap<String, Value>>>,
-    local: HashMap<String, Value>,
+    frames: Vec<Rc<RefCell<HashMap<String, Value>>>>,
+    /// Frames below this belong outside the function being called: `set`
+    /// can't change them, so functions have no side effects.
+    fence: usize,
+}
+
+/// Why `set` failed.
+pub enum SetError {
+    Missing,
+    OutsideFunction,
 }
 
 impl Env {
-    fn get(&self, name: &str) -> Option<&Value> {
-        self.local
-            .get(name)
-            .or_else(|| self.scopes.iter().rev().find_map(|s| s.get(name)))
+    fn get(&self, name: &str) -> Option<Value> {
+        self.frames.iter().rev().find_map(|f| f.borrow().get(name).cloned())
     }
+    /// Declare (or redeclare) in the innermost scope.
     fn set(&mut self, name: String, v: Value) {
-        self.local.insert(name, v);
+        if self.frames.is_empty() {
+            self.frames.push(Rc::default());
+        }
+        self.frames.last().unwrap().borrow_mut().insert(name, v);
+    }
+    /// Change an existing variable where it was declared.
+    fn assign(&self, name: &str, v: Value) -> Result<(), SetError> {
+        for (i, f) in self.frames.iter().enumerate().rev() {
+            if let Some(slot) = f.borrow_mut().get_mut(name) {
+                if i < self.fence {
+                    return Err(SetError::OutsideFunction);
+                }
+                *slot = v;
+                return Ok(());
+            }
+        }
+        Err(SetError::Missing)
     }
     fn child(&self) -> Env {
-        let mut scopes = self.scopes.clone();
-        if !self.local.is_empty() {
-            scopes.push(Rc::new(self.local.clone()));
-        }
-        Env { scopes, local: HashMap::new() }
+        let mut frames = self.frames.clone();
+        frames.push(Rc::default());
+        Env { frames, fence: self.fence }
     }
     fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.local.keys().cloned().collect();
-        for s in &self.scopes {
-            v.extend(s.keys().cloned());
-        }
-        v
+        self.frames.iter().flat_map(|f| f.borrow().keys().cloned().collect::<Vec<_>>()).collect()
     }
 }
 
 pub struct Evaluator {
     depth: usize,
+    /// Shapes already prepared for `trace`, by identity.
+    traced: HashMap<*const Block, (Rc<Block>, crate::render::world::World)>,
 }
 
 impl Default for Evaluator {
@@ -125,7 +147,7 @@ impl Default for Evaluator {
 
 /// Evaluate a whole file into the top-level `scene` block.
 pub fn eval_program(stmts: &[Stmt], prelude: Env) -> Result<Block, Error> {
-    let mut ev = Evaluator { depth: 0 };
+    let mut ev = Evaluator::new();
     let mut env = prelude.child();
     let mut items = Vec::new();
     ev.body(stmts, &mut env, &mut items)?;
@@ -142,7 +164,7 @@ pub fn prelude() -> Env {
     env.set("pi".into(), Value::Num(std::f64::consts::PI));
     env.set("true".into(), Value::Bool(true));
     env.set("false".into(), Value::Bool(false));
-    let mut ev = Evaluator { depth: 0 };
+    let mut ev = Evaluator::new();
     let mut items = Vec::new();
     ev.body(&stmts, &mut env, &mut items).expect("prelude evaluates");
     env
@@ -165,7 +187,50 @@ fn vec3(v: &Value, span: Span, what: &str) -> Result<DVec3, Error> {
 
 impl Evaluator {
     pub fn new() -> Evaluator {
-        Evaluator { depth: 0 }
+        Evaluator { depth: 0, traced: HashMap::new() }
+    }
+
+    /// `trace(shape, from, direction)`: the first place a ray hits `shape`,
+    /// as a `hit` block with `hit`, `point`, `normal` and `distance`.
+    fn trace(&mut self, a: &[Value], span: Span) -> Result<Value, Error> {
+        if a.len() != 3 {
+            return Err(Error::new(span, format!("`trace` takes 3 arguments (shape, from, direction), got {}", a.len()))
+                .hint("e.g. `trace(ground, <x, 10, z>, <0, -1, 0>)`"));
+        }
+        if a.iter().any(trace::is_sym) {
+            return Err(Error::new(span, "`trace` can't take a value that depends on the point"));
+        }
+        let shape = match &a[0] {
+            Value::Block(b) => b.clone(),
+            other => {
+                return Err(Error::new(span, format!("the first argument of `trace` must be a shape, got a {}", other.type_name()))
+                    .hint("name the shape with `let`, e.g. `let ground = plane {}`, and pass the name"))
+            }
+        };
+        let from = vec3(&a[1], span, "the start of the ray (argument 2 of `trace`)")?;
+        let dir = vec3(&a[2], span, "the direction (argument 3 of `trace`)")?;
+        if dir.length() == 0.0 || !from.is_finite() || !dir.is_finite() {
+            return Err(Error::new(span, "`trace` needs a non-zero, finite direction and start"));
+        }
+        let key = Rc::as_ptr(&shape);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.traced.entry(key) {
+            let scene = super::lower::shape_scene(&shape)?;
+            slot.insert((shape.clone(), crate::render::world::World::new(&scene)));
+        }
+        let world = &self.traced[&key].1;
+        let d = dir.normalize();
+        let ray = crate::render::geometry::Ray { o: from, d };
+        let item = |key: &str, value: Value| Item { key: key.into(), value, span };
+        let items = match world.intersect(&ray, 0.0, f64::INFINITY) {
+            Some(h) => vec![
+                item("hit", Value::Bool(true)),
+                item("point", Value::Vec(h.p)),
+                item("normal", Value::Vec(h.n)),
+                item("distance", Value::Num(h.t)),
+            ],
+            None => vec![item("hit", Value::Bool(false))],
+        };
+        Ok(Value::Block(Rc::new(Block { kind: "hit".into(), items, span })))
     }
 
     fn body(&mut self, stmts: &[Stmt], env: &mut Env, out: &mut Vec<Item>) -> Result<(), Error> {
@@ -180,6 +245,25 @@ impl Evaluator {
             Stmt::Let { name, value, .. } => {
                 let v = self.expr(value, env)?;
                 env.set(name.clone(), v);
+            }
+            Stmt::Set { name, value, span } => {
+                let v = self.expr(value, env)?;
+                match env.assign(name, v) {
+                    Ok(()) => {}
+                    Err(SetError::Missing) => {
+                        let mut e = Error::new(*span, format!("there is no variable `{name}` to set"));
+                        let names = env.names();
+                        e = match suggest(name, names.iter().map(|s| s.as_str())) {
+                            Some(s) => e.hint(format!("did you mean `{s}`? To make a new variable, declare it first: `let {name} = ...`")),
+                            None => e.hint(format!("declare it first: `let {name} = ...`")),
+                        };
+                        return Err(e);
+                    }
+                    Err(SetError::OutsideFunction) => {
+                        return Err(Error::new(*span, format!("a function can't change `{name}`, which belongs outside it"))
+                            .hint("functions have no side effects: return a value instead, or declare a new variable with `let`"))
+                    }
+                }
             }
             Stmt::Fn { name, params, body, .. } => {
                 // `call` re-binds the function's own name, so recursion works.
@@ -294,7 +378,7 @@ impl Evaluator {
                 Value::List(Rc::new(v))
             }
             ExprKind::Var(name) => match env.get(name) {
-                Some(v) => v.clone(),
+                Some(v) => v,
                 None => {
                     let mut err = Error::new(span, format!("unknown name `{name}`"));
                     let names = env.names();
@@ -316,6 +400,20 @@ impl Evaluator {
                     (Value::SymVec(_), "x" | "r") => trace::component(&b, 0).unwrap(),
                     (Value::SymVec(_), "y" | "g") => trace::component(&b, 1).unwrap(),
                     (Value::SymVec(_), "z" | "b") => trace::component(&b, 2).unwrap(),
+                    (Value::Block(bl), _) => match bl.items.iter().rev().find(|i| &i.key == field) {
+                        Some(it) => it.value.clone(),
+                        None => {
+                            let mut e = Error::new(span, format!("this `{}` block has no `{field}`", bl.kind));
+                            if bl.kind == "hit" && bl.items.iter().any(|i| i.key == "hit" && matches!(i.value, Value::Bool(false))) {
+                                e = e.hint("the ray missed, so there is no hit point: check `.hit` first, like `if h.hit { ... }`");
+                            } else {
+                                let mut keys: Vec<&str> = bl.items.iter().map(|i| i.key.as_str()).collect();
+                                keys.dedup();
+                                e = e.hint(if keys.is_empty() { "it has no properties".to_string() } else { format!("it has: {}", keys.join(", ")) });
+                            }
+                            return Err(e);
+                        }
+                    },
                     _ => return Err(Error::new(span, format!("a {} has no field `.{field}`", b.type_name()))),
                 }
             }
@@ -375,10 +473,8 @@ impl Evaluator {
                     vals.push(self.expr(a, env)?);
                 }
                 match env.get(name) {
-                    Some(Value::Func(f)) => {
-                        let f = f.clone();
-                        self.call(&f, vals, span)?
-                    }
+                    Some(Value::Func(f)) => self.call(&f, vals, span)?,
+                    None if name == "trace" => self.trace(&vals, span)?,
                     Some(other) => {
                         return Err(Error::new(span, format!("`{name}` is a {}, not a function", other.type_name())))
                     }
@@ -399,6 +495,7 @@ impl Evaluator {
             return Err(Error::new(span, "function calls nested too deeply (infinite recursion?)"));
         }
         let mut env = f.env.child();
+        env.fence = env.frames.len() - 1;
         // allow recursion: the function can see itself
         env.set(
             f.name.clone(),

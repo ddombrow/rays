@@ -134,6 +134,29 @@ pub fn lower(root: &Block) -> Result<Scene, Error> {
     Ok(l.scene)
 }
 
+/// Lower one shape on its own, for `trace`.
+pub fn shape_scene(b: &Block) -> Result<Scene, Error> {
+    if !GEOMETRY.contains(&b.kind.as_str()) {
+        return Err(Error::new(b.span, format!("`trace` needs a shape, but this is a `{}` block", b.kind))
+            .hint(format!("shapes are: {}", GEOMETRY.join(", "))));
+    }
+    let mut l = Lowerer {
+        scene: Scene {
+            settings: Settings::default(),
+            camera: Camera::default(),
+            sky: Sky::default(),
+            lights: vec![],
+            materials: vec![],
+            objects: vec![],
+        },
+        material_index: HashMap::new(),
+    };
+    let default_mat = l.intern(Material::default());
+    let node = l.geometry(b, DMat4::IDENTITY, default_mat)?;
+    l.scene.objects.push(node);
+    Ok(l.scene)
+}
+
 /// Check that every item key in `b` is one of `allowed` (blocks of
 /// geometry kinds are allowed separately when `children` is set).
 fn check_keys(b: &Block, allowed: &[&str], children: bool) -> Result<(), Error> {

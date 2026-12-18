@@ -4,6 +4,7 @@
 //! ```text
 //! body   := stmt*
 //! stmt   := "let" IDENT "=" expr
+//!         | "set" IDENT "=" expr
 //!         | "fn" IDENT "(" params ")" "=" expr
 //!         | "for" IDENT "in" expr [".." expr] "{" body "}"
 //!         | "if" expr "{" body "}" ["else" ("{" body "}" | if-stmt)]
@@ -22,7 +23,7 @@ pub struct Parser {
     pos: usize,
 }
 
-const KEYWORDS: &[&str] = &["let", "fn", "for", "in", "if", "else"];
+const KEYWORDS: &[&str] = &["let", "set", "fn", "for", "in", "if", "else"];
 
 pub fn parse(toks: Vec<Token>) -> Result<Vec<Stmt>, Error> {
     let mut p = Parser { toks, pos: 0 };
@@ -116,6 +117,13 @@ impl Parser {
                 self.expect(Tok::Eq, "`=` after the variable name")?;
                 let value = self.expr()?;
                 Ok(Stmt::Let { name, value, span })
+            }
+            "set" => {
+                self.next();
+                let name = self.ident("a variable name after `set`")?;
+                self.expect(Tok::Eq, "`=` after the variable name")?;
+                let value = self.expr()?;
+                Ok(Stmt::Set { name, value, span })
             }
             "fn" => {
                 self.next();

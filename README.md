@@ -40,6 +40,11 @@ difference {
   shapes (gyroids, noisy rocks, twisted bars) and procedural colors (marble,
   wood), with `noise` and `fbm` built in. Isosurfaces are traced with
   interval arithmetic, so there is no `max_gradient` to tune.
+- **Scattering and generators, Gilles Tran style:** compile-time
+  `trace(shape, from, dir)` finds where a ray lands, to drop snow, grass or
+  rocks onto any shape, and `set` carries state through loops for random
+  walks like MadPipe's pipes. See `examples/snow.ray` and
+  `examples/pipes.ray`.
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -53,6 +58,10 @@ difference {
 ![Metaballs](docs/images/blob.png)
 
 ![Runtime functions: a gyroid ball, a noise rock and a twisted bar on marble](docs/images/functions.png)
+
+![Snow dropped onto rocks and a log with trace](docs/images/snow.png)
+
+![Random-walk pipes after Gilles Tran's MadPipe](docs/images/pipes.png)
 
 ## Getting started
 

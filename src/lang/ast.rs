@@ -6,6 +6,8 @@ use super::error::Span;
 pub enum Stmt {
     /// `let name = expr`
     Let { name: String, value: Expr, span: Span },
+    /// `set name = expr`: change an existing variable.
+    Set { name: String, value: Expr, span: Span },
     /// `fn name(a, b) = expr`
     Fn { name: String, params: Vec<String>, body: Expr, span: Span },
     /// `for x in a..b { ... }` or `for x in list { ... }`

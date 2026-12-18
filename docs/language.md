@@ -54,6 +54,27 @@ transforms accumulate. A bare `name {}` places an unmodified copy.
 
 A block stored in a variable is **not** in the scene until placed.
 
+Read a block's properties with a dot: `ball.radius`, `gold.metallic`. If
+a property is given twice, the last one counts. Transforms aren't applied:
+`sphere { center <1, 0, 0>  translate <5, 0, 0> }.center` is `<1, 0, 0>`.
+
+### Changing variables: `set`
+
+`let` makes a new variable; `set` changes an existing one, where it was
+declared. That is how a loop carries something from one pass to the next:
+
+```
+let pos = <0, 0, 0>
+for i in 0..20 {
+  set pos = pos + <rand(i), 0, rand(i, 1)>    // a random walk
+  sphere { center pos  radius 0.05 }
+}
+```
+
+A `let` inside a loop body or block is new on every pass and gone after
+it. A function can `set` its own variables but not ones from outside it:
+functions return values, they don't have side effects.
+
 ### Expressions
 
 `+ - * / %` work on numbers and vectors (component-wise; a number with a
@@ -100,6 +121,31 @@ is a property whose value starts with parentheses.
 | `fbm(p, octaves)` | fractal noise: `octaves` (1–12) layers of `noise`, each twice as fine and half as strong, in [-1, 1] |
 | `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
 | `step(edge, x)` | 0 if `x < edge`, else 1 |
+| `trace(shape, from, dir)` | where a ray first hits a shape (see below) |
+
+### Dropping things onto shapes: `trace`
+
+`trace(shape, from, direction)` shoots a ray at a shape while the scene is
+being built and returns a `hit` block: `.hit` (true or false), and when it
+hit, `.point`, `.normal` (pointing out of the shape) and `.distance`. Use it
+to put things on surfaces: grass on terrain, snow on rocks, lamps on a
+ceiling.
+
+```
+let ground = isosurface { function hills  min <-10, -1, -10> max <10, 1, 10> }
+ground {}
+for i in 0..500 {
+  let h = trace(ground, <rand(i) * 20 - 10, 5, rand(i, 1) * 20 - 10>, <0, -1, 0>)
+  if h.hit && h.normal.y > 0.7 {          // only on gentle slopes
+    cone { from h.point  to h.point + h.normal * 0.3  radius 0.04 }
+  }
+}
+```
+
+The shape is any shape value, including unions, CSG and isosurfaces, with
+its transforms. It is prepared once and reused for every `trace` call
+with the same variable, so thousands of traces are cheap. Check `.hit`
+before using `.point`: a ray that misses has no point.
 
 ## Scene blocks
 

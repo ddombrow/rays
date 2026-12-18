@@ -90,14 +90,25 @@ lighting and materials before calling a scene done.
 - [Art of Illusion](https://sourceforge.net/p/aoi/code/HEAD/tree/) (GPL,
   Java) — procedural texture graphs, triangle-mesh and subdivision
   modelling; design reference only.
+- Gilles Tran's POV-Ray macros, http://www.oyonale.com (site's HTTPS is
+  broken: fetch over plain HTTP). MakeGrass (`downloads/makegrass.zip`) and
+  MadPipe (`downloads/madpipe.zip`) are CC-BY 2.0: portable with credit to
+  Gilles Tran. MakeSnow (page 35, `trace` + blob), MakeCloud (page 36, df3
+  media), ExtrudeSpline (page 22, sweep a profile spline along a path —
+  phase 4). Check each file's header for its license before porting.
 
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
 2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`). Next for isosurfaces: speed (mean-value / derivative intervals), patterns for roughness and other properties.
-3. Poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
+3. Meshes with instancing (one mesh, many transforms: MakeGrass-style
+   prairies), then poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
 4. Spline patches and NURBS (truck), with high-level builders (loft, revolve, sweep).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
+
+Later: height fields from greyscale images (`height_field`, and images
+readable inside runtime functions); volumetric media with runtime-function
+densities (clouds, à la MakeCloud).
 
 Mixed-representation CSG: exact ray-CSG where every shape can report
 inside-segments; otherwise convert to watertight meshes.

@@ -336,3 +336,76 @@ fn identical_materials_are_stored_once() {
     // the default, 5 colors (-0 roughness is 0), one function color, one with other roughness
     assert_eq!(s.materials.len(), 1 + 5 + 2, "{:#?}", s.materials);
 }
+
+// ---- set, block properties, trace -------------------------------------------
+
+#[test]
+fn set_carries_values_through_loops() {
+    near(num("0 + 0\n"), 0.0);
+    // a running total, and a random walk
+    let s = ok("let total = 0\nfor i in 1..5 { set total = total + i }\nsphere { center <total, 0, 0> }");
+    near(transform(&s.objects[0]).w_axis.x, 10.0);
+    let s = ok("let pos = <0, 0, 0>\nfor i in 0..3 {\n  set pos = pos + <1, 0, 0>\n  sphere { center pos  radius 0.1 }\n}");
+    let xs: Vec<f64> = s.objects.iter().map(|o| transform(o).w_axis.x).collect();
+    assert_eq!(xs, vec![1.0, 2.0, 3.0]);
+    // `set` reaches out of nested blocks and ifs; `let` inside makes a new variable
+    let s = ok("let n = 0\nunion { for i in 0..4 { if i % 2 == 0 { set n = n + 1 } } sphere {} }\nlet m = 5\nfor i in 0..2 { let m = 100 }\nsphere { center <n, m, 0> }");
+    let w = transform(&s.objects[1]).w_axis;
+    assert_eq!((w.x, w.y), (2.0, 5.0));
+    // functions see the current value of what they captured
+    let s = ok("let k = 1\nfn f() = k\nset k = 7\nsphere { center <f(), 0, 0> }");
+    near(transform(&s.objects[0]).w_axis.x, 7.0);
+}
+
+#[test]
+fn set_errors() {
+    fails("set x = 1", 1, 1, &["no variable `x` to set", "let x = ..."]);
+    fails("let count = 0\nset cuont = 1", 2, 1, &["did you mean `count`?"]);
+    fails("let n = 0\nfn bump() = union { set n = n + 1 }\nbump()", 2, 21, &["a function can't change `n`", "no side effects"]);
+    // inside a function, its own variables can change
+    ok("fn f(a) = union { let t = a\n set t = t + 1\n sphere { radius t } }\nf(1)");
+    ok("fn f(a) = union { set a = a * 2\n sphere { radius a } }\nf(1)");
+}
+
+#[test]
+fn block_properties() {
+    near(num("sphere { radius 3  radius 4 }.radius"), 4.0); // the last one wins, like in lowering
+    near(num("gold.metallic"), 1.0);
+    fails("let b = sphere { radius 1 }\nsphere { radius b.size }", 2, 17, &["this `sphere` block has no `size`", "it has: radius"]);
+}
+
+#[test]
+fn trace_finds_surfaces() {
+    // straight down onto a box top, and onto a tilted plane
+    let src = "let table = box { min <-1, 0, -1> max <1, 0.8, 1> }
+let h = trace(table, <0.2, 5, 0.3>, <0, -2, 0>)
+sphere { center h.point  radius 0.1 }
+sphere { center h.normal }
+sphere { center <h.distance, select(h.hit, 1, 0), 0> }
+let miss = trace(table, <5, 5, 5>, <0, -1, 0>)
+sphere { center <select(miss.hit, 1, 0), 0, 0> }";
+    let s = ok(src);
+    let w = |i: usize| transform(&s.objects[i]).w_axis.truncate();
+    assert!((w(0) - DVec3::new(0.2, 0.8, 0.3)).length() < 1e-9, "{}", w(0));
+    assert!((w(1) - DVec3::Y).length() < 1e-9);
+    assert!((w(2) - DVec3::new(4.2, 1.0, 0.0)).length() < 1e-9);
+    assert_eq!(w(3).x, 0.0);
+    // works on CSG, transforms and isosurfaces
+    let s = ok("fn hill(p) = p.y - 0.5 * cos(p.x)
+let ground = isosurface { function hill  size 6 }
+let h = trace(difference { box { size 2 } sphere { radius 0.5 } translate <0, 3, 0> }, <0, 9, 0>, <0, -1, 0>)
+let g = trace(ground, <0, 2.9, 0>, <0, -1, 0>)
+sphere { center <h.point.y, g.point.y, g.normal.y> }");
+    let w = transform(&s.objects[0]).w_axis;
+    assert!((w.x - 4.0).abs() < 1e-9 && (w.y - 0.5).abs() < 1e-9 && (w.z - 1.0).abs() < 1e-6, "{w}");
+}
+
+#[test]
+fn trace_errors() {
+    fails("let h = trace(sphere {}, <0, 5, 0>)", 1, 9, &["takes 3 arguments", "trace(ground"]);
+    fails("let h = trace(1, <0, 5, 0>, <0, -1, 0>)", 1, 9, &["must be a shape, got a number"]);
+    fails("let h = trace(material {}, <0, 5, 0>, <0, -1, 0>)", 1, 15, &["needs a shape, but this is a `material` block"]);
+    fails("let h = trace(sphere {}, <0, 5, 0>, <0, 0, 0>)", 1, 9, &["non-zero"]);
+    fails("let h = trace(sphere {}, <5, 5, 5>, <0, -1, 0>)\nsphere { center h.point }", 2, 17, &["the ray missed", "h.hit"]);
+    fails("let h = trace(sphere { radius -1 }, <5, 5, 5>, <0, -1, 0>)", 1, 24, &["greater than 0"]);
+}

@@ -1,0 +1,85 @@
+// Pipes that wander like the old screensaver, after Gilles Tran's MadPipe
+// macro (CC-BY 2.0, http://www.oyonale.com): a random walk along the six
+// axis directions, straight runs joined by quarter-torus elbows, with
+// flanges and the odd valve. `set` carries the walk from step to step.
+
+settings { width 800  height 450  samples 128 }
+
+camera {
+  position <0.3, 1.6, 6.5>
+  look_at  <0, 1.45, 0>
+  fov 42
+}
+
+sky { color #8a9099  strength 0.6 }
+sphere_light { center <-3, 5, 5>  radius 0.6  power 6000  color #ffe8cc }
+sphere_light { center <4, 2.5, 3>  radius 0.4  power 1500  color #b8d0ff }
+
+plane { material { color #5a5550  roughness 0.8 } }
+plane { normal <0, 0, 1>  offset -1.2  material { color #6e6a63  roughness 0.9 } }
+
+let r = 0.07     // pipe radius
+let bend = 0.22  // elbow radius
+let lo = <-3.2, 0.25, -0.95>   // the pipes stay inside this box
+let hi = <3.2, 2.9, 0.9>
+let dirs = [<1, 0, 0>, <-1, 0, 0>, <0, 1, 0>, <0, -1, 0>, <0, 0, 1>, <0, 0, -1>]
+
+fn inside(q) = q.x > lo.x && q.x < hi.x && q.y > lo.y && q.y < hi.y && q.z > lo.z && q.z < hi.z
+
+fn flange(at, d) = cylinder { from at - d * 0.03  to at + d * 0.03  radius r * 1.45 }
+
+fn valve(at, d, side) = union {
+  cylinder { from at  to at + side * 0.28  radius 0.025 }
+  torus { center at + side * 0.28  normal side  major 0.16  minor 0.022 }
+  cylinder { from at - d * 0.09  to at + d * 0.09  radius r * 1.6 }
+  material { color #b0302a  roughness 0.4 }
+}
+
+// A pipe of `steps` straight runs, starting at `start` going `first`.
+fn pipe(seed, start, first, steps, metal) = union {
+  let pos = start
+  let prev = first
+  for i in 0..steps {
+    // pick a direction: never straight back, never out of the box
+    let len = 0.55 + rand(seed, i) * 0.9
+    let d = prev
+    let found = false
+    for j in 0..6 {
+      let c = dirs[(floor(rand(seed + 1, i) * 6) + j) % 6]
+      if !found && c != prev * -1 && inside(pos + c * (len + bend)) {
+        set d = c
+        set found = true
+      }
+    }
+    let next = pos + d * len
+
+    // join the previous run: an elbow when turning, a short piece when not
+    if i > 0 {
+      if d == prev {
+        cylinder { from pos - prev * bend  to pos + d * bend  radius r }
+      } else {
+        let c = pos - prev * bend + d * bend
+        intersection {
+          torus { center c  normal cross(prev, d)  major bend  minor r }
+          plane { normal d  offset dot(d, c) }
+          plane { normal prev * -1  offset -dot(prev, c) }
+        }
+      }
+    }
+    cylinder { from pos + d * bend  to next - d * bend  radius r }
+    flange(pos + d * bend, d)
+    flange(next - d * bend, d)
+    if rand(seed + 2, i) < 0.25 && len > 0.9 {
+      let side = select(d.y == 0, <0, 1, 0>, <0, 0, 1>)
+      valve((pos + next) / 2, d, side)
+    }
+    set pos = next
+    set prev = d
+  }
+  material metal
+}
+
+pipe(3, <-3, 0.6, 0>, <1, 0, 0>, 34, copper)
+pipe(11, <3, 2.4, -0.5>, <-1, 0, 0>, 30, steel)
+pipe(27, <2.5, 0.3, 0.6>, <0, 1, 0>, 26, brass)
+pipe(40, <-3, 2.2, 0.5>, <1, 0, 0>, 20, material { color #2f5f8a  metallic 0.3  roughness 0.35 })
