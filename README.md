@@ -59,6 +59,10 @@ difference {
   glasses, vases, chess pieces; partial turns are capped), and `loft` skins
   a series of outlines along a path (square to round). See
   `examples/lathe.ray`.
+- **Bézier patches:** `patch` (POV-Ray's `bicubic_patch`), 16 control points
+  with exact normals. `examples/teapot.ray` is the Utah teapot (Martin
+  Newell's data as adapted by Alexander Enzmann for POV-Ray's sample scene,
+  CC-BY 3.0).
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -82,6 +86,8 @@ difference {
 ![A chain, a hose, twisted candles and a ribbon, from splines and sweeps](docs/images/splines.png)
 
 ![A wine glass, a vase, a cutaway bowl, chess pawns and a perfume bottle, from revolve and loft](docs/images/lathe.png)
+
+![The Utah teapot in chrome over a checkered floor, after POV-Ray's teapot.pov](docs/images/teapot.png)
 
 ## Getting started
 
@@ -107,7 +113,7 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
-4. Splines, sweeps, revolve and loft (✅); next, spline patches and NURBS
+4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS
 5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
 
 ## License

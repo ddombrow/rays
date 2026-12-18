@@ -18,7 +18,7 @@ the result and iterate.
 - `src/spline.rs` — centripetal Catmull–Rom splines measured by arc length,
   rotation-minimizing frames, ear clipping. `sweep`, `revolve` and `loft`
   (in `lower.rs`, built on `outline` + `grid`) turn them into meshes, so
-  they share geometry like any mesh.
+  they share geometry like any mesh; so does `patch` (Bézier).
 - `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
@@ -94,6 +94,9 @@ lighting and materials before calling a scene done.
 - `~/truck` (Apache-2.0) — NURBS / B-rep kernel for the NURBS phase; usable as a dependency or ported with attribution.
 - `~/povray` (AGPL), `~/sculta` (GPL), `~/openscad` (GPL) — design
   reference only; do not copy code.
+  Exception: POV-Ray's sample scenes under `~/povray/distribution/scenes`
+  carry a CC-BY 3.0 header (check each file): their data and layouts may
+  be ported with credit (`examples/teapot.ray` ports `teapot.inc`).
 - [Art of Illusion](https://sourceforge.net/p/aoi/code/HEAD/tree/) (GPL,
   Java) — procedural texture graphs, triangle-mesh and subdivision
   modelling; design reference only.
@@ -113,7 +116,8 @@ lighting and materials before calling a scene done.
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
 4. ✅ Splines (`spline`, `at`, `tangent`, `orient`), `sweep` (profile along a path, taper, twist),
    `revolve` (lathe) and `loft` (skin through outlines); `examples/lathe.ray`.
-   Next: spline patches and NURBS (truck).
+   Bicubic Bézier `patch`; `examples/teapot.ray`.
+   Next: NURBS (truck).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
 
 Later: height fields from greyscale images (`height_field`, and images

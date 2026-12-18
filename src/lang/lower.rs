@@ -11,7 +11,7 @@ use super::eval::{Block, Item, Value};
 use super::trace::{self, Returns};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "patch", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale", "orient"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -49,17 +49,19 @@ struct MeshCache {
 }
 
 /// Properties that define a mesh's geometry.
-const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep", "revolve", "loft"];
+const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep", "revolve", "loft", "patch"];
 /// Properties that define a sweep's geometry.
 const SWEEP_PARAMS: &[&str] = &["path", "radius", "profile", "sides", "segments", "taper", "twist", "caps"];
 /// Properties that define a revolve's geometry.
 const REVOLVE_PARAMS: &[&str] = &["profile", "angle", "sides", "segments", "caps"];
 /// Properties that define a loft's geometry.
 const LOFT_PARAMS: &[&str] = &["path", "profiles", "positions", "sides", "segments", "caps"];
+/// Properties that define a Bézier patch.
+const PATCH_PARAMS: &[&str] = &["points", "steps"];
 
 /// Blocks that become triangle meshes.
 fn is_mesh_kind(kind: &str) -> bool {
-    matches!(kind, "mesh" | "sweep" | "revolve" | "loft")
+    matches!(kind, "mesh" | "sweep" | "revolve" | "loft" | "patch")
 }
 
 /// The properties that define a mesh-like block's geometry.
@@ -68,6 +70,7 @@ fn mesh_params(kind: &str) -> &'static [&'static str] {
         "sweep" => SWEEP_PARAMS,
         "revolve" => REVOLVE_PARAMS,
         "loft" => LOFT_PARAMS,
+        "patch" => PATCH_PARAMS,
         _ => MESH_PARAMS,
     }
 }
@@ -177,7 +180,7 @@ fn mesh_id(b: &Rc<Block>, with_transforms: bool, cache: &mut MeshCache) -> u32 {
 
 fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
     let params = mesh_params(&b.kind);
-    let mut k = vec![1000 + ["mesh", "sweep", "revolve", "loft"].iter().position(|m| *m == b.kind).unwrap_or(0) as u64];
+    let mut k = vec![1000 + ["mesh", "sweep", "revolve", "loft", "patch"].iter().position(|m| *m == b.kind).unwrap_or(0) as u64];
     for it in &b.items {
         let tag = match params.iter().position(|p| *p == it.key) {
             Some(i) => i as u64,
@@ -224,6 +227,7 @@ fn geometry_of(b: &Block) -> Result<Geom, Error> {
         "sweep" => sweep_geometry(b),
         "revolve" => revolve_geometry(b),
         "loft" => loft_geometry(b),
+        "patch" => patch_geometry(b),
         _ => mesh_geometry(b),
     }
 }
@@ -731,6 +735,84 @@ fn loft_geometry(b: &Block) -> Result<Geom, Error> {
     Ok(g)
 }
 
+/// `patch`: a bicubic Bézier patch (16 control points, 4 rows of 4), cut
+/// into a grid of `steps` × `steps` quads with exact normals.
+fn patch_geometry(b: &Block) -> Result<Geom, Error> {
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let Some(pit) = get("points") else {
+        return Err(Error::new(b.span, "`patch` needs `points`: 16 control points, 4 rows of 4")
+            .hint("`points [<0, 0, 0>, <1, 0, 0>, <2, 0, 0>, <3, 0, 0>,  <0, 0, 1>, ...]` (row by row)"));
+    };
+    let Value::List(l) = &pit.value else {
+        return Err(Error::new(pit.span, format!("`points` must be a list of 16 vectors, got a {}", pit.value.type_name())));
+    };
+    if l.len() != 16 {
+        return Err(Error::new(pit.span, format!("`points` needs 16 control points (4 rows of 4), got {}", l.len())));
+    }
+    let mut c = [DVec3::ZERO; 16];
+    for (i, v) in l.iter().enumerate() {
+        match v {
+            Value::Vec(p) if p.is_finite() => c[i] = *p,
+            v => return Err(Error::new(pit.span, format!("`points` must hold vectors <x, y, z>, but item {i} is a {}", v.type_name()))),
+        }
+    }
+    let steps = get("steps").map(|it| count(it, 1.0, 256.0)).transpose()?.unwrap_or(8);
+
+    // Bernstein weights and their derivatives
+    let basis = |t: f64| {
+        let s = 1.0 - t;
+        ([s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t], [-3.0 * s * s, 3.0 * s * (s - 2.0 * t), 3.0 * t * (2.0 * s - t), 3.0 * t * t])
+    };
+    // point, d/du, d/dv; u runs along a row, v from row to row
+    let eval = |u: f64, v: f64| {
+        let ((bu, du), (bv, dv)) = (basis(u), basis(v));
+        let (mut p, mut pu, mut pv) = (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO);
+        for r in 0..4 {
+            for k in 0..4 {
+                let q = c[r * 4 + k];
+                p += q * bu[k] * bv[r];
+                pu += q * du[k] * bv[r];
+                pv += q * bu[k] * dv[r];
+            }
+        }
+        (p, pu, pv)
+    };
+    let size = c.iter().fold(0.0f64, |m, q| m.max(q.abs().max_element())).max(1e-300);
+    let mut g = Geom::default();
+    for j in 0..=steps {
+        for i in 0..=steps {
+            let (u, v) = (i as f64 / steps as f64, j as f64 / steps as f64);
+            let (p, pu, pv) = eval(u, v);
+            let mut n = pu.cross(pv);
+            if n.length() < 1e-10 * size * size {
+                // a collapsed edge (all of a row at one point): take the
+                // normal from just inside the patch
+                let e = 1e-4;
+                let (_, pu, pv) = eval(u + if u < 0.5 { e } else { -e }, v + if v < 0.5 { e } else { -e });
+                n = pu.cross(pv);
+            }
+            g.positions.push(p);
+            g.normals.push(n.normalize_or_zero());
+        }
+    }
+    let w = steps as u32 + 1;
+    for j in 0..steps as u32 {
+        for i in 0..steps as u32 {
+            let (a, bb, cc, d) = (j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i);
+            for t in [[a, bb, cc], [a, cc, d]] {
+                let [p0, p1, p2] = t.map(|k| g.positions[k as usize]);
+                if (p1 - p0).cross(p2 - p0).length() > 1e-14 * size * size {
+                    g.tris.push(t);
+                }
+            }
+        }
+    }
+    if g.tris.is_empty() {
+        return Err(Error::new(pit.span, "the patch is flat to nothing: its control points don't span an area"));
+    }
+    Ok(g)
+}
+
 /// Build a mesh block's geometry in its own space (its transforms not
 /// applied), with the meshes inside it merged in.
 fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
@@ -769,7 +851,7 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
                     v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
                 }
             }
-            "mesh" | "sweep" | "revolve" | "loft" => match &it.value {
+            "mesh" | "sweep" | "revolve" | "loft" | "patch" => match &it.value {
                 Value::Block(c) if is_mesh_kind(&c.kind) => children.push(c.clone()),
                 _ => return Err(Error::new(it.span, format!("`{}` inside `mesh` must be a block", it.key))),
             },
@@ -1444,7 +1526,7 @@ impl Lowerer {
             "torus" => &["center", "normal", "major", "minor"],
             "blob" => &["reach", "sphere", "cylinder"],
             "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
-            "mesh" | "sweep" | "revolve" | "loft" => mesh_params(&b.kind),
+            "mesh" | "sweep" | "revolve" | "loft" | "patch" => mesh_params(&b.kind),
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();

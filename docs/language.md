@@ -518,6 +518,34 @@ loft {
 Like sweeps, revolves and lofts are meshes: copies are cheap and they can
 go inside a `mesh`.
 
+### Bézier patches: `patch`
+
+A **patch** is a smooth curved surface shaped by 16 control points, 4
+rows of 4 (POV-Ray's `bicubic_patch`). It passes through the four corner
+points; the others pull the surface toward them. Patches that share edge
+points join seamlessly, so many of them make a smooth object: the Utah
+teapot is 32 (`examples/teapot.ray`).
+
+```
+patch {
+  points [<0, 0, 0>, <1, 0, 0>,  <2, 0, 0>,  <3, 0, 0>,
+          <0, 0, -1>, <1, 1, -1>, <2, 1, -1>, <3, 0, -1>,
+          <0, 0, -2>, <1, 1, -2>, <2, 1, -2>, <3, 0, -2>,
+          <0, 0, -3>, <1, 0, -3>, <2, 0, -3>, <3, 0, -3>]
+  steps 12
+  material steel
+}
+```
+
+| property | |
+|---|---|
+| `points [...]` | 16 control points, row by row |
+| `steps` | quads along each side (default 8); the normals are exact, so a few go a long way |
+
+A patch is a mesh too: put many inside one `mesh` (with one material) to
+make an object you can copy cheaply. It is a surface, not a solid, so it
+doesn't belong in CSG.
+
 ## Materials
 
 ```

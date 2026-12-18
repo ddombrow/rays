@@ -709,3 +709,48 @@ fn revolve_and_loft_errors() {
     fails(&format!("loft {{ path [<0, 0, 0>, <0, 0, 1>]  profiles [{sq}, {sq}]  positions [0.5, 0.2] }}"), 1, 118, &["go up"]);
     fails(&format!("loft {{ path spline([<0, 0, 0>, <1, 0, 0>, <0, 1, 0>], true)  profiles [{sq}, {sq}] }}"), 1, 8, &["must be open"]);
 }
+
+#[test]
+fn bezier_patches() {
+    // a flat patch: a (steps + 1)² grid, normals straight up (u × v)
+    let flat: Vec<String> = (0..16).map(|i| format!("<{}, 0, {}>", i % 4, -(i / 4))).collect();
+    let s = ok(&format!("patch {{ points [{}]  steps 4 }}", flat.join(", ")));
+    let m = &s.meshes[0];
+    assert_eq!(m.positions.len(), 25);
+    assert_eq!(m.triangles.len(), 32);
+    for n in &m.normals {
+        assert!(v3(*n).abs_diff_eq(DVec3::Y, 1e-9), "{n:?}");
+    }
+    // it passes through its corners, and the triangles agree with the normals
+    let has = |p: DVec3| m.positions.iter().any(|q| v3(*q).abs_diff_eq(p, 1e-6));
+    assert!(has(DVec3::ZERO) && has(DVec3::new(3.0, 0.0, -3.0)));
+    for t in &m.triangles {
+        let [a, b, c] = t.map(|i| v3(m.positions[i as usize]));
+        assert!((b - a).cross(c - a).dot(v3(m.normals[t[0] as usize])) > 0.0);
+    }
+    // a first row collapsed to a point (like the teapot's lid): no
+    // degenerate triangles there, and the normals there still make sense
+    let dome: Vec<String> = (0..16).map(|i| {
+        let (r, k) = (i / 4, i % 4);
+        if r == 0 { "<0, 1, 0>".to_string() } else { format!("<{}, {}, {}>", k as f64 - 1.5, 1.0 - r as f64 * 0.3, r as f64 - 1.5) }
+    }).collect();
+    let s = ok(&format!("patch {{ points [{}]  steps 6 }}", dome.join(", ")));
+    let m = &s.meshes[0];
+    assert_eq!(m.triangles.len(), 6 * 6 * 2 - 6, "one triangle of each quad on the point is dropped");
+    assert!(m.normals.iter().all(|n| (v3(*n).length() - 1.0).abs() < 1e-6));
+    // patches merge into meshes
+    let s = ok(&format!("mesh {{ patch {{ points [{0}] }}  patch {{ points [{0}]  translate <3, 0, 0> }} }}", flat.join(", ")));
+    assert_eq!(s.meshes[0].positions.len(), 2 * 81);
+}
+
+#[test]
+fn patch_errors() {
+    fails("patch { steps 4 }", 1, 1, &["needs `points`", "4 rows of 4"]);
+    fails("patch { points [<0, 0, 0>] }", 1, 9, &["16 control points", "got 1"]);
+    fails("patch { points 3 }", 1, 9, &["list of 16 vectors"]);
+    let pts = vec!["<0, 0, 0>"; 15].join(", ");
+    fails(&format!("patch {{ points [{pts}, 1] }}"), 1, 9, &["item 15 is a number"]);
+    fails(&format!("patch {{ points [{pts}, <0, 0, 0>] }}"), 1, 9, &["flat to nothing"]);
+    fails(&format!("patch {{ points [{pts}, <1, 0, 0>]  steps 0 }}"), 1, 194, &["whole number from 1"]);
+    fails(&format!("patch {{ points [{pts}, <1, 0, 0>]  step 4 }}"), 1, 194, &["did you mean `steps`"]);
+}
