@@ -9,6 +9,7 @@ use glam::DVec3;
 
 use super::ast::*;
 use super::error::{suggest, Error, Span};
+use super::trace;
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -19,6 +20,14 @@ pub enum Value {
     List(Rc<Vec<Value>>),
     Block(Rc<Block>),
     Func(Rc<Func>),
+    /// A number that depends on the point, while tracing a runtime
+    /// function: an instruction index (see `trace`).
+    Sym(u32),
+    /// A vector with components that depend on the point.
+    SymVec([u32; 3]),
+    /// A comparison that depends on the point: 1 or 0 at runtime, but a
+    /// bool to the language, as at compile time.
+    SymBool(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +62,9 @@ impl Value {
             Value::List(_) => "list",
             Value::Block(_) => "block",
             Value::Func(_) => "function",
+            Value::Sym(_) => "number that depends on the point",
+            Value::SymVec(_) => "vector that depends on the point",
+            Value::SymBool(_) => "bool that depends on the point",
         }
     }
 }
@@ -60,13 +72,13 @@ impl Value {
 /// Every block kind the language knows. Lowering validates their contents.
 pub const BLOCK_KINDS: &[&str] = &[
     "camera", "sky", "settings", "point_light", "sun", "sphere_light", "material", "sphere", "box",
-    "cylinder", "cone", "plane", "torus", "blob", "union", "intersection", "difference", "checker",
+    "cylinder", "cone", "plane", "torus", "blob", "isosurface", "union", "intersection", "difference", "checker",
 ];
 
 pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
-    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker",
+    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "select", "step",
 ];
 
 /// Lexically scoped variables. Cheap to clone (scopes are shared).
@@ -103,6 +115,12 @@ impl Env {
 
 pub struct Evaluator {
     depth: usize,
+}
+
+impl Default for Evaluator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Evaluate a whole file into the top-level `scene` block.
@@ -146,6 +164,10 @@ fn vec3(v: &Value, span: Span, what: &str) -> Result<DVec3, Error> {
 }
 
 impl Evaluator {
+    pub fn new() -> Evaluator {
+        Evaluator { depth: 0 }
+    }
+
     fn body(&mut self, stmts: &[Stmt], env: &mut Env, out: &mut Vec<Item>) -> Result<(), Error> {
         for s in stmts {
             self.stmt(s, env, out)?;
@@ -242,11 +264,8 @@ impl Evaluator {
     }
 
     fn truthy(&mut self, e: &Expr, env: &Env) -> Result<bool, Error> {
-        match self.expr(e, env)? {
-            Value::Bool(b) => Ok(b),
-            Value::Num(n) => Ok(n != 0.0),
-            other => Err(Error::new(e.span, format!("condition must be a bool or number, got a {}", other.type_name()))),
-        }
+        let v = self.expr(e, env)?;
+        truthy(&v, e.span)
     }
 
     pub fn expr(&mut self, e: &Expr, env: &Env) -> Result<Value, Error> {
@@ -255,11 +274,18 @@ impl Evaluator {
             ExprKind::Num(n) => Value::Num(*n),
             ExprKind::Str(s) => Value::Str(s.as_str().into()),
             ExprKind::Hex(c) => Value::Vec(DVec3::from_array(*c)),
-            ExprKind::Vec3(a, b, c) => Value::Vec(DVec3::new(
-                num(&self.expr(a, env)?, a.span, "vector component")?,
-                num(&self.expr(b, env)?, b.span, "vector component")?,
-                num(&self.expr(c, env)?, c.span, "vector component")?,
-            )),
+            ExprKind::Vec3(a, b, c) => {
+                let (x, y, z) = (self.expr(a, env)?, self.expr(b, env)?, self.expr(c, env)?);
+                if [&x, &y, &z].iter().any(|v| trace::is_sym(v)) {
+                    trace::vec3([&x, &y, &z], [a.span, b.span, c.span])?
+                } else {
+                    Value::Vec(DVec3::new(
+                        num(&x, a.span, "vector component")?,
+                        num(&y, b.span, "vector component")?,
+                        num(&z, c.span, "vector component")?,
+                    ))
+                }
+            }
             ExprKind::List(items) => {
                 let mut v = Vec::with_capacity(items.len());
                 for i in items {
@@ -287,6 +313,9 @@ impl Evaluator {
                     (Value::Vec(v), "x" | "r") => Value::Num(v.x),
                     (Value::Vec(v), "y" | "g") => Value::Num(v.y),
                     (Value::Vec(v), "z" | "b") => Value::Num(v.z),
+                    (Value::SymVec(_), "x" | "r") => trace::component(&b, 0).unwrap(),
+                    (Value::SymVec(_), "y" | "g") => trace::component(&b, 1).unwrap(),
+                    (Value::SymVec(_), "z" | "b") => trace::component(&b, 2).unwrap(),
                     _ => return Err(Error::new(span, format!("a {} has no field `.{field}`", b.type_name()))),
                 }
             }
@@ -303,6 +332,7 @@ impl Evaluator {
                         })?
                     }
                     Value::Vec(v) if (0..3).contains(&i) => Value::Num(v[i as usize]),
+                    Value::SymVec(_) if (0..3).contains(&i) => trace::component(&b, i as usize).unwrap(),
                     _ => return Err(Error::new(span, format!("cannot index a {} with {i}", b.type_name()))),
                 }
             }
@@ -312,15 +342,28 @@ impl Evaluator {
                     (UnOp::Neg, Value::Num(n)) => Value::Num(-n),
                     (UnOp::Neg, Value::Vec(v)) => Value::Vec(-v),
                     (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                    (UnOp::Neg, v @ (Value::Sym(_) | Value::SymVec(_))) => trace::neg(&v, span)?,
+                    (UnOp::Not, v @ Value::SymBool(_)) => trace::not(&v, span)?,
                     (_, v) => return Err(Error::new(span, format!("cannot apply this operator to a {}", v.type_name()))),
                 }
             }
             ExprKind::Binary(op, a, b) => {
-                if *op == BinOp::And {
-                    return Ok(Value::Bool(self.truthy(a, env)? && self.truthy(b, env)?));
-                }
-                if *op == BinOp::Or {
-                    return Ok(Value::Bool(self.truthy(a, env)? || self.truthy(b, env)?));
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let x = self.expr(a, env)?;
+                    if trace::is_sym(&x) {
+                        let y = self.expr(b, env)?;
+                        return trace::binary(*op, &x, &y, span);
+                    }
+                    // short-circuit, unless the right side depends on the point
+                    let first = truthy(&x, a.span)?;
+                    if first == (*op == BinOp::Or) {
+                        return Ok(Value::Bool(first));
+                    }
+                    let y = self.expr(b, env)?;
+                    if trace::is_sym(&y) {
+                        return trace::binary(*op, &x, &y, span);
+                    }
+                    return Ok(Value::Bool(truthy(&y, b.span)?));
                 }
                 let x = self.expr(a, env)?;
                 let y = self.expr(b, env)?;
@@ -345,7 +388,7 @@ impl Evaluator {
         })
     }
 
-    fn call(&mut self, f: &Func, args: Vec<Value>, span: Span) -> Result<Value, Error> {
+    pub fn call(&mut self, f: &Func, args: Vec<Value>, span: Span) -> Result<Value, Error> {
         if args.len() != f.params.len() {
             return Err(Error::new(
                 span,
@@ -394,8 +437,21 @@ fn emit(v: Value, span: Span, out: &mut Vec<Item>) -> Result<(), Error> {
     }
 }
 
+fn truthy(v: &Value, span: Span) -> Result<bool, Error> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Num(n) => Ok(*n != 0.0),
+        Value::Sym(_) | Value::SymVec(_) | Value::SymBool(_) => Err(Error::new(span, "`if` can't depend on the point in a runtime function")
+            .hint("pick between values with select(condition, a, b), or use min, max, step or smoothstep")),
+        other => Err(Error::new(span, format!("condition must be a bool or number, got a {}", other.type_name()))),
+    }
+}
+
 fn binary(op: BinOp, x: Value, y: Value, span: Span) -> Result<Value, Error> {
     use Value::*;
+    if trace::is_sym(&x) || trace::is_sym(&y) {
+        return trace::binary(op, &x, &y, span);
+    }
     let arith = |a: f64, b: f64| match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
@@ -463,6 +519,9 @@ pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> DVec3 {
 }
 
 fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
+    if a.iter().any(trace::is_sym) {
+        return trace::builtin(name, a, span);
+    }
     let arity = |n: usize| -> Result<(), Error> {
         if a.len() == n {
             Ok(())
@@ -567,6 +626,35 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
                 return Err(Error::new(span, "`rand` takes up to 2 arguments: rand(seed, salt)"));
             }
             Value::Num(hash01(seed, salt))
+        }
+        "noise" => {
+            arity(1)?;
+            match &a[0] {
+                Value::Vec(p) => Value::Num(crate::func::noise(*p).0),
+                _ => return Err(Error::new(span, "`noise` takes a point <x, y, z>").hint("e.g. `noise(p * 4)`")),
+            }
+        }
+        "fbm" => {
+            arity(2)?;
+            match &a[0] {
+                Value::Vec(p) => Value::Num(trace::fbm_const(*p, trace::octaves(&a[1], span)?)),
+                _ => return Err(Error::new(span, "`fbm` takes a point <x, y, z> and a number of octaves").hint("e.g. `fbm(p * 2, 5)`")),
+            }
+        }
+        "select" => {
+            arity(3)?;
+            if truthy(&a[0], span)? { a[1].clone() } else { a[2].clone() }
+        }
+        "step" => {
+            arity(2)?;
+            let (edge, x) = (&a[0], &a[1]);
+            match (edge, x) {
+                (Value::Num(e), Value::Num(x)) => Value::Num((e <= x) as u8 as f64),
+                _ => {
+                    let (e, x) = (v(0)?, v(1)?);
+                    Value::Vec(DVec3::new((e.x <= x.x) as u8 as f64, (e.y <= x.y) as u8 as f64, (e.z <= x.z) as u8 as f64))
+                }
+            }
         }
         "len" => {
             arity(1)?;

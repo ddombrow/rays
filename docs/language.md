@@ -96,6 +96,10 @@ is a property whose value starts with parentheses.
 | `rand(seed)`, `rand(seed, salt)` | deterministic pseudo-random number in [0, 1) |
 | `len(list)` | |
 | `checker(a, b, size)` | checker pattern for a material `color` |
+| `noise(p)` | smooth gradient noise of a point, in [-1, 1] (0 on whole-number points) |
+| `fbm(p, octaves)` | fractal noise: `octaves` (1–12) layers of `noise`, each twice as fine and half as strong, in [-1, 1] |
+| `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
+| `step(edge, x)` | 0 if `x < edge`, else 1 |
 
 ## Scene blocks
 
@@ -213,6 +217,58 @@ blob {
 
 A blob is an exact solid like the others, so it works inside CSG.
 
+### Shapes from formulas: `isosurface`
+
+An `isosurface` is everything where a function of the point is **below 0**
+(below `threshold`), inside a box. Write the function as an ordinary `fn`
+of a point `p` (or of `x, y, z`) and pass it by name:
+
+```
+fn ball(p) = length(p) - 1                     // a sphere of radius 1
+fn rock(p) = length(p) - 0.8 + 0.2 * fbm(p * 2, 5)
+fn gyroid(p) = abs(sin(p.x * 6) * cos(p.y * 6) + sin(p.y * 6) * cos(p.z * 6) + sin(p.z * 6) * cos(p.x * 6)) - 0.2
+
+isosurface {
+  function rock
+  size 2.2              // the box: `center`/`size` (default size 2) or `min`/`max`
+  material { color #8a8075  roughness 0.9 }
+  translate <0, 0.8, 0>
+}
+```
+
+- `p` is in the shape's own space; transforms after it move the result.
+- The box closes the shape: where the function is still negative at the
+  box's walls, you get flat faces. Make the box a bit larger than the shape.
+- Signed distance functions (shadertoy-style `length(p) - r`,
+  `max(a, b)` for intersection, `min(a, b)` for union, `max(a, -b)` to
+  subtract) work directly, but any function does: it needn't be a distance.
+- Combine with `max` / `min` inside one function, or with CSG outside it:
+  an isosurface is a solid like any other.
+- Features smaller than about 1/10000 of the box can be missed; noise with
+  many octaves renders slower than plain shapes.
+
+### Runtime functions
+
+Functions used as `function` (or as a material `color`) run **while
+rendering**, at every point. They are ordinary `fn`s, compiled the way Zig
+does `comptime`: everything that doesn't depend on the point — `let`
+variables, other function calls with fixed arguments, `rand`, list
+lookups — is worked out once when the scene loads, and only the arithmetic
+on the point is left for the renderer.
+
+```
+let freq = 3
+fn ripple(p) = sin(length(p) * freq * 2 * pi)   // `freq * 2 * pi` is folded
+```
+
+Inside them you can use numbers, vectors, arithmetic, comparisons and
+`&& || !`, the math built-ins, `mix clamp smoothstep step select`,
+`noise` and `fbm`, and your own functions. Because the point isn't known
+until rendering, a few things can't depend on it: `if` (use
+`select(cond, a, b)`, or `min`/`max`/`step`), loops, `rand` (use `noise`),
+and the number of `fbm` octaves. The same `fn` called with a plain
+vector, like `rock(<1, 0, 0>)`, just returns a number.
+
 ## Materials
 
 ```
@@ -223,7 +279,7 @@ material gold { roughness 0.4 }            // a preset, modified
 
 | property | default | |
 |---|---|---|
-| `color` | 0.8 gray | base color, or `checker(a, b, size)` |
+| `color` | 0.8 gray | base color, `checker(a, b, size)`, or a function of the point (below) |
 | `roughness` | 0.5 | 0 = mirror-smooth, 1 = fully matte |
 | `metallic` | 0 | 1 = metal (`color` tints reflections) |
 | `transmission` | 0 | 1 = glass-like (`color` tints transmitted light) |
@@ -233,6 +289,20 @@ material gold { roughness 0.4 }            // a preset, modified
 
 Presets: `white matte plastic rubber chrome mirror steel silver gold
 copper brass glass water diamond`.
+
+### Procedural colors
+
+Give `color` a function of the point that returns a color (sRGB, like
+`#rrggbb`; a number means gray). It is evaluated at every shading point, in
+world space:
+
+```
+fn marble(p) = mix(#f4f1ea, #5c5a66, pow(0.5 + 0.5 * sin(p.x * 3 + 6 * fbm(p * 0.8, 5)), 6))
+fn wood(p) = mix(#c08a50, #7a4a22, smoothstep(0.3, 0.7, (sqrt(p.x * p.x + p.z * p.z) * 12 + 2 * noise(p * 3)) % 1))
+fn tiles(p) = select((floor(p.x) + floor(p.z)) % 2 == 0, #eeeeee, #333333)
+
+plane { material { color marble  roughness 0.2 } }
+```
 
 ## Tips for good images
 

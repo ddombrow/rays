@@ -53,9 +53,19 @@ fn build(context: &Context, scene: &Scene) -> Built {
             ..Default::default()
         };
         let m = &scene.materials[part.material];
+        let mut cpu = cpu;
         let base = match &m.color {
             ColorSource::Solid { color } => *color,
             ColorSource::Checker { a, b, .. } => (*a + *b) * 0.5,
+            ColorSource::Function { .. } => {
+                // per-vertex colors show the pattern, at mesh resolution
+                let colors = part.positions.iter().map(|p| {
+                    let p = DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                    linear_to_srgb8(m.color.at(p), 255)
+                });
+                cpu.colors = Some(colors.collect());
+                DVec3::ONE
+            }
         };
         let glass = (1.0 - m.metallic) * m.transmission > 0.5;
         let cpu_mat = CpuMaterial {

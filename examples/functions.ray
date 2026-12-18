@@ -1,0 +1,50 @@
+// Runtime functions: an ordinary `fn` of a point `p` becomes a program the
+// renderer runs at every point. Shapes from formulas (isosurface) and
+// procedural colors. Anything not depending on `p` is computed once, at
+// compile time.
+
+settings { width 800  height 450  samples 128 }
+
+camera {
+  position <0, 2.2, 6.5>
+  look_at  <0, 0.8, 0>
+  fov 34
+}
+
+sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+sun { elevation 40  azimuth -35  strength 3 }
+
+// a marble floor: stripes bent by fractal noise
+fn marble(p) = mix(#f4f1ea, #5c5a66, pow(0.5 + 0.5 * sin(p.x * 3 + 6 * fbm(p * 0.8, 5)), 6))
+plane { material { color marble  roughness 0.25 } }
+
+// a gyroid lattice, cut to a ball
+let cells = 7
+fn gyroid(p) = abs(sin(p.x * cells) * cos(p.y * cells) + sin(p.y * cells) * cos(p.z * cells) + sin(p.z * cells) * cos(p.x * cells)) - 0.25
+fn lattice(p) = max(gyroid(p), length(p) - 1)
+isosurface {
+  function lattice
+  size 2.1
+  material copper
+  translate <-1.9, 1, 0>
+}
+
+// a rock: a sphere pushed in and out by noise
+fn rock(p) = length(p * <1, 1.4, 1>) - 0.85 + 0.22 * fbm(p * 2.2, 6)
+isosurface {
+  function rock
+  size 2.4
+  material { color #8a8075  roughness 0.9 }
+  translate <0, 0.62, -0.4>
+}
+
+// a twisted bar: small functions compose, and each slice turns with height
+fn turn(p, a) = <p.x * cos(a) - p.z * sin(a), p.y, p.x * sin(a) + p.z * cos(a)>
+fn bar(q) = max(abs(q.x) - 0.28, abs(q.z) - 0.28, abs(q.y) - 0.95)
+fn twisted(p) = bar(turn(p, p.y * 1.6))
+isosurface {
+  function twisted
+  size 2.2
+  material { color #3d6fb0  metallic 1  roughness 0.2 }
+  translate <1.9, 1, 0>
+}

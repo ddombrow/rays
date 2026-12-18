@@ -34,6 +34,12 @@ difference {
   on the ray's inside-segments, as in POV-Ray.
 - **Metaballs:** `blob { sphere { } cylinder { } }`, ray-traced directly
   with exact root finding.
+- **Runtime functions:** an ordinary `fn` of a point becomes a program the
+  renderer runs at every point, Zig-`comptime` style: whatever doesn't
+  depend on the point is folded at load time. Use them for `isosurface`
+  shapes (gyroids, noisy rocks, twisted bars) and procedural colors (marble,
+  wood), with `noise` and `fbm` built in. Isosurfaces are traced with
+  interval arithmetic, so there is no `max_gradient` to tune.
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -45,6 +51,8 @@ difference {
 - **Preview:** `rays view` opens a fast rasterized 3D view that reloads on save.
 
 ![Metaballs](docs/images/blob.png)
+
+![Runtime functions: a gyroid ball, a noise rock and a twisted bar on marble](docs/images/functions.png)
 
 ## Getting started
 
@@ -67,7 +75,7 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 ## Roadmap
 
 1. ✅ Language, scene IR, exact primitives and ray-CSG, path tracer, CLI
-2. ✅ Metaballs
+2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
 3. Polygon-mesh modeling with semantic selectors (`top face`, not vertex 417)
    and subdivision surfaces
 4. Spline patches and NURBS, with loft, revolve and sweep builders

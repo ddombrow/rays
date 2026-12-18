@@ -7,6 +7,7 @@ use glam::{DMat3, DMat4, DVec3};
 use smallvec::SmallVec;
 
 use super::blob::Field;
+use super::iso::Iso;
 use crate::scene::{CsgOp, Node, Shape};
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +95,7 @@ pub enum Solid {
     Prim(Prim),
     Csg(Box<Csg>),
     Blob { field: Box<Field>, mat: u32 },
+    Iso(Box<Iso>),
 }
 
 pub struct Csg {
@@ -136,6 +138,9 @@ impl Solid {
             Node::Blob { reach, parts, material } => {
                 Solid::Blob { field: Box::new(Field::new(*reach, parts)), mat: *material as u32 }
             }
+            Node::Isosurface { func, threshold, min, max, transform, material } => {
+                Solid::Iso(Box::new(Iso::new(func, *threshold, *min, *max, transform, *material as u32)))
+            }
         }
     }
 
@@ -159,6 +164,7 @@ impl Solid {
                 Some(local.transformed(&p.to_local.inverse()))
             }
             Solid::Blob { field, .. } => Some(field.bounds),
+            Solid::Iso(iso) => Some(iso.bounds),
             Solid::Csg(c) => {
                 let bs = &c.kid_bounds;
                 match c.op {
@@ -193,6 +199,7 @@ impl Solid {
                 }
             }
             Solid::Blob { field, mat } => field.segs(ray, tmin, tmax, *mat, out),
+            Solid::Iso(iso) => iso.segs(ray, tmin, tmax, out),
             Solid::Csg(c) => {
                 let misses = |i: usize| matches!(c.kid_bounds[i], Some(b) if b.hit(ray.o, inv_d, tmin, tmax).is_none());
                 let mut acc = Segs::new();
@@ -240,6 +247,9 @@ impl Solid {
                 }
             }
             return None;
+        }
+        if let Solid::Iso(iso) = self {
+            return iso.first_hit(ray, tmin, tmax);
         }
         let mut segs = Segs::new();
         self.segs(ray, inv_d, tmin, tmax, &mut segs);

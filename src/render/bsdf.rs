@@ -8,7 +8,7 @@ use glam::DVec3;
 use std::f64::consts::PI;
 
 use super::sampling::{cosine_hemisphere, luminance, to_world, Rng};
-use crate::scene::{ColorSource, Material};
+use crate::scene::Material;
 
 pub struct Bsdf {
     /// Shading normal, on the same side as `wo`.
@@ -37,17 +37,7 @@ pub struct Sample {
 const DELTA_ALPHA: f64 = 1e-3;
 
 pub fn base_color(m: &Material, p: DVec3) -> DVec3 {
-    match &m.color {
-        ColorSource::Solid { color } => *color,
-        ColorSource::Checker { a, b, size } => {
-            let q = (p / *size).floor();
-            if (q.x + q.y + q.z).rem_euclid(2.0) < 0.5 {
-                *a
-            } else {
-                *b
-            }
-        }
-    }
+    m.color.at(p)
 }
 
 fn schlick(f0: DVec3, cos: f64) -> DVec3 {

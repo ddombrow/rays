@@ -4,9 +4,10 @@ use glam::{DMat4, DQuat, DVec3};
 
 use super::error::{suggest, Error, Span};
 use super::eval::{Block, Item, Value};
+use super::trace::{self, Returns};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -212,6 +213,40 @@ fn blob(b: &Block, world: DMat4, material: usize) -> Result<Node, Error> {
         return Err(Error::new(b.span, msg).hint("add a shape: `blob { sphere { radius 0.5 } }`"));
     }
     Ok(Node::Blob { reach, parts, material })
+}
+
+/// `isosurface { function f  threshold 0  min <..> max <..> }`
+fn isosurface(b: &Block, world: DMat4, material: usize) -> Result<Node, Error> {
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let Some(fit) = get("function") else {
+        return Err(Error::new(b.span, "`isosurface` needs a `function`")
+            .hint("define one and pass it by name: `fn ball(p) = length(p) - 1` then `isosurface { function ball }`"));
+    };
+    let func = match &fit.value {
+        Value::Func(f) => trace::compile(f, fit.span, Returns::Number, "an isosurface function")?,
+        v => {
+            return Err(Error::new(fit.span, format!("`function` must be a function, got a {}", v.type_name()))
+                .hint("pass a function by name, without calling it: `function ball`, not `function ball(p)`"))
+        }
+    };
+    let threshold = get("threshold").map(as_num).transpose()?.unwrap_or(0.0);
+    let (min, max) = match (get("min"), get("max"), get("center"), get("size")) {
+        (Some(a), Some(c), None, None) => (as_vec(a)?, as_vec(c)?),
+        (None, None, center, size) => {
+            let c = center.map(as_vec).transpose()?.unwrap_or(DVec3::ZERO);
+            let s = size.map(as_vec_or_num).transpose()?.unwrap_or(DVec3::splat(2.0));
+            (c - s / 2.0, c + s / 2.0)
+        }
+        (Some(_), None, ..) | (None, Some(_), ..) => {
+            return Err(Error::new(b.span, "an isosurface's box needs both `min` and `max`").hint("or use `center` and `size`"))
+        }
+        _ => return Err(Error::new(b.span, "give the isosurface's box either `min`/`max` or `center`/`size`, not both")),
+    };
+    let (lo, hi) = (min.min(max), min.max(max));
+    if (hi - lo).min_element() <= 0.0 {
+        return Err(Error::new(b.span, "the isosurface's box is flat: min and max must differ on every axis"));
+    }
+    Ok(Node::Isosurface { func, threshold, min: lo, max: hi, transform: world, material })
 }
 
 fn blob_part(b: &Block, world: DMat4) -> Result<BlobPart, Error> {
@@ -476,6 +511,7 @@ impl Lowerer {
                             }
                             ColorSource::Checker { a, b: bb, size }
                         }
+                        Value::Func(f) => ColorSource::Function { func: trace::compile(f, it.span, Returns::Color, "a color function")? },
                         _ => ColorSource::Solid { color: as_color(it)? },
                     }
                 }
@@ -508,6 +544,7 @@ impl Lowerer {
             "plane" => &["normal", "offset"],
             "torus" => &["center", "normal", "major", "minor"],
             "blob" => &["reach", "sphere", "cylinder"],
+            "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();
@@ -542,6 +579,9 @@ impl Lowerer {
 
         if b.kind == "blob" {
             return blob(b, world, mat);
+        }
+        if b.kind == "isosurface" {
+            return isosurface(b, world, mat);
         }
 
         if csg {

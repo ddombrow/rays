@@ -5,6 +5,7 @@ pub mod blob;
 pub mod bsdf;
 pub mod denoise;
 pub mod geometry;
+pub mod iso;
 pub mod lights;
 pub mod output;
 pub mod sampling;

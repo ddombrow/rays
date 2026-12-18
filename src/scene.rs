@@ -9,6 +9,8 @@
 use glam::{DMat4, DVec3};
 use serde::{Deserialize, Serialize};
 
+pub use crate::func::Func;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub settings: Settings,
@@ -113,6 +115,27 @@ pub enum Light {
 pub enum ColorSource {
     Solid { color: DVec3 },
     Checker { a: DVec3, b: DVec3, size: f64 },
+    /// A runtime function of the world-space point returning an *sRGB*
+    /// color (converted to linear when evaluated).
+    Function { func: Func },
+}
+
+impl ColorSource {
+    /// Linear color at world point `p`.
+    pub fn at(&self, p: DVec3) -> DVec3 {
+        match self {
+            ColorSource::Solid { color } => *color,
+            ColorSource::Checker { a, b, size } => {
+                let q = (p / *size).floor();
+                if (q.x + q.y + q.z).rem_euclid(2.0) < 0.5 { *a } else { *b }
+            }
+            ColorSource::Function { func } => {
+                let c = func.color(p);
+                let c = if c.is_finite() { c.clamp(DVec3::ZERO, DVec3::ONE) } else { DVec3::ZERO };
+                crate::lang::lower::srgb_to_linear(c)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -192,4 +215,7 @@ pub enum Node {
     /// Metaballs; see `render::blob` for the field. `reach` (> 1) is how far
     /// each part's influence extends, in multiples of its radius.
     Blob { reach: f64, parts: Vec<BlobPart>, material: usize },
+    /// The region where `func(p) < threshold`, inside the box [min, max];
+    /// `p` is in the shape's own space, `transform` places it in the world.
+    Isosurface { func: Func, threshold: f64, min: DVec3, max: DVec3, transform: DMat4, material: usize },
 }

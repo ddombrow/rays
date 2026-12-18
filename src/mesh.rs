@@ -6,7 +6,7 @@ use glam::{DMat4, DVec3};
 use manifold3d::{CrossSection, Manifold};
 
 use crate::render::blob::Field;
-use crate::scene::{BlobPart, CsgOp, Node, Scene, Shape};
+use crate::scene::{BlobPart, CsgOp, Func, Node, Scene, Shape};
 
 /// Triangles of one object that share a material.
 pub struct MeshPart {
@@ -60,6 +60,21 @@ fn blob(reach: f64, parts: &[BlobPart]) -> Manifold {
     Manifold::from_sdf(f, (b.min.to_array(), b.max.to_array()), edge, 0.0, edge * 0.01)
 }
 
+/// Mesh an isosurface in its own space, closed off by its box.
+fn isosurface(func: &Func, threshold: f64, lo: DVec3, hi: DVec3) -> Manifold {
+    let size = hi - lo;
+    let edge = size.max_element() / 128.0;
+    // positive inside: below the threshold and within the box
+    let f = |x, y, z| {
+        let p = DVec3::new(x, y, z);
+        let v = threshold - func.value(p);
+        let v = if v.is_nan() { -1.0 } else { v };
+        v.min((p - lo).min_element()).min((hi - p).min_element())
+    };
+    let pad = DVec3::splat(edge * 2.0);
+    Manifold::from_sdf(f, ((lo - pad).to_array(), (hi + pad).to_array()), edge, 0.0, edge * 0.01)
+}
+
 struct Mesher<'a> {
     detail: &'a Detail,
     /// Manifold original ID → material index.
@@ -99,6 +114,10 @@ impl Mesher<'_> {
                 self.tag(m, *material)
             }
             Node::Blob { reach, parts, material } => self.tag(blob(*reach, parts), *material),
+            Node::Isosurface { func, threshold, min, max, transform, material } => {
+                let m = isosurface(func, *threshold, *min, *max).transform(&affine(transform));
+                self.tag(m, *material)
+            }
             Node::Csg { op, children } => {
                 let kids: Vec<Manifold> = children.iter().map(|c| self.node(c)).collect();
                 match op {
@@ -178,6 +197,27 @@ mod tests {
             assert!((d.length() - 0.5).abs() < 0.01, "vertex at radius {}", d.length());
             assert!(d.dot(DVec3::new(n[0] as f64, n[1] as f64, n[2] as f64)) > 0.0, "normals point out");
         }
+    }
+
+    #[test]
+    fn isosurface_mesh_matches_the_surface_and_box() {
+        // a ball of radius 0.8 cut flat by its box at y = 0.5
+        let src = "fn ball(p) = length(p) - 0.8\nisosurface { function ball  min <-1, -1, -1>  max <1, 0.5, 1>  translate <0, 1, 0> }";
+        let scene = crate::lang::compile(src).unwrap();
+        let parts = mesh_scene(&scene, &Detail::default());
+        assert_eq!(parts.len(), 1);
+        let (mut ball, mut lid) = (0, 0);
+        for p in &parts[0].positions {
+            let d = DVec3::new(p[0] as f64, p[1] as f64 - 1.0, p[2] as f64);
+            if (d.y - 0.5).abs() < 0.02 {
+                lid += 1;
+                assert!(d.length() < 0.81);
+            } else {
+                ball += 1;
+                assert!((d.length() - 0.8).abs() < 0.02, "vertex at radius {}", d.length());
+            }
+        }
+        assert!(ball > 100 && lid > 10, "{ball} on the ball, {lid} on the cut");
     }
 
     #[test]

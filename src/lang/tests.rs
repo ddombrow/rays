@@ -230,3 +230,102 @@ fn blob_errors() {
     fails("blob { reach 1 sphere { } }", 1, 8, &["between 1.1 and 10"]);
     fails("blob { sphere { raduis 1 } }", 1, 17, &["did you mean `radius`"]);
 }
+
+// ---- runtime functions ---------------------------------------------------
+
+fn iso_func(s: &Scene) -> &Func {
+    s.objects
+        .iter()
+        .find_map(|o| match o {
+            Node::Isosurface { func, .. } => Some(func),
+            _ => None,
+        })
+        .expect("an isosurface")
+}
+
+/// The same `fn`, called with a plain point at compile time and traced into
+/// a tape for the renderer, must agree everywhere.
+#[test]
+fn runtime_functions_match_compile_time() {
+    let bodies = [
+        "length(p) - 1",
+        "p.x * p.y - p.z / 3 + p[1] % 0.7",
+        "sin(p.x * 3) * cos(p.y) + atan2(p.y, p.x) + abs(p.z) - sqrt(abs(p.x))",
+        "pow(abs(p.x), 3) + pow(abs(p.y) + 1, 0.5) + exp(-p.z) + ln(1 + p.x * p.x)",
+        "min(p.x, p.y, p.z) + max(p.x, 0.5) + clamp(p.y, -0.2, 0.3) + floor(p.z * 2) + round(p.x)",
+        "mix(p.x, p.y, 0.25) + smoothstep(-1, 1, p.z) + step(0.1, p.x) + dot(p, <1, 2, 3>) + cross(p, <0, 1, 0>).x",
+        "select(p.x < p.y && p.z >= 0 || !(p.x > 0.5), 2, -3) + select(p.x == p.y, 1, 0) + select(p.y != 1, 1, 0)",
+        "length(normalize(p + <0.1, 0.2, 0.3>)) + radians(degrees(p.x)) + vec(p.x, 1, 2).z",
+        "noise(p * 3) + fbm(p, 5) * 2 - fbm(<p.z, p.x, p.y> + 4, 3)",
+    ];
+    for body in bodies {
+        let s = ok(&format!("fn f(p) = {body}\nisosurface {{ function f }}"));
+        let func = iso_func(&s);
+        for i in 0..20 {
+            let p = DVec3::new(i as f64 * 0.37 - 3.1, (i * 7 % 11) as f64 * 0.29 - 1.4, (i * 3 % 5) as f64 * 0.51 - 1.2);
+            let at = format!("<{}, {}, {}>", p.x, p.y, p.z);
+            let compiled = ok(&format!("fn f(p) = {body}\nsphere {{ center <f({at}), 0, 0> }}"));
+            let want = transform(&compiled.objects[0]).w_axis.x;
+            let got = func.value(p);
+            assert!((want - got).abs() < 1e-9, "`{body}` at {p}: {want} vs {got}");
+        }
+    }
+}
+
+#[test]
+fn runtime_functions_fold_constants_and_share_work() {
+    // `k` and `sin(1)` are known at compile time: X, 3, ×, sin(1), +
+    let s = ok("let k = 3\nfn f(p) = p.x * k + sin(1)\nisosurface { function f }");
+    assert_eq!(iso_func(&s).ops.len(), 5, "{:?}", iso_func(&s).ops);
+    // a function that ignores the point is a constant
+    let s = ok("fn f(p) = 2 * 3 - 7\nisosurface { function f }");
+    assert_eq!(iso_func(&s).ops, vec![crate::func::Op::Const(-1.0)]);
+    // repeated subexpressions are computed once
+    let s = ok("fn f(p) = sin(p.x) * sin(p.x) + sin(p.x)\nisosurface { function f }");
+    assert_eq!(iso_func(&s).ops.len(), 4, "{:?}", iso_func(&s).ops);
+    // helper functions, captured constants and x, y, z parameters
+    let s = ok("let r = 0.5\nfn ball(q, r) = length(q) - r\nfn f(x, y, z) = ball(<x, y * 2, z>, r)\nisosurface { function f }");
+    near(iso_func(&s).value(DVec3::new(0.0, 0.25, 0.0)), 0.0);
+}
+
+#[test]
+fn isosurface_lowering() {
+    let s = ok("fn f(p) = length(p) - 1\nisosurface { function f  threshold 0.5  min <-1, -2, -3> max <1, 2, 3>  translate <0, 1, 0>  material gold }");
+    let Node::Isosurface { threshold, min, max, transform, .. } = &s.objects[0] else { panic!() };
+    assert_eq!((*threshold, *min, *max), (0.5, DVec3::new(-1.0, -2.0, -3.0), DVec3::new(1.0, 2.0, 3.0)));
+    assert_eq!(transform.w_axis.y, 1.0);
+    // default box: center 0, size 2
+    let s = ok("fn f(p) = length(p) - 1\nisosurface { function f }");
+    let Node::Isosurface { min, max, .. } = &s.objects[0] else { panic!() };
+    assert_eq!((*min, *max), (DVec3::splat(-1.0), DVec3::ONE));
+}
+
+#[test]
+fn color_functions() {
+    let s = ok("fn stripes(p) = select(p.x % 1 < 0.5, #ff0000, #0000ff)\nsphere { material { color stripes } }");
+    let ColorSource::Function { .. } = &s.materials.last().unwrap().color else { panic!() };
+    let c = &s.materials.last().unwrap().color;
+    assert_eq!(c.at(DVec3::new(0.25, 0.0, 0.0)), DVec3::X);
+    assert_eq!(c.at(DVec3::new(0.75, 0.0, 0.0)), DVec3::Z);
+    // a number means grey; colors are sRGB like everywhere else
+    let s = ok("fn g(p) = 0.5\nsphere { material { color g } }");
+    near(s.materials.last().unwrap().color.at(DVec3::ZERO).x, srgb_to_linear(DVec3::splat(0.5)).x);
+}
+
+#[test]
+fn runtime_function_errors() {
+    fails("fn f(p) = 1\nisosurface { }", 2, 1, &["needs a `function`", "fn ball(p)"]);
+    fails("fn f(p) = 1\nisosurface { function f(<0,0,0>) }", 2, 14, &["must be a function, got a number", "without calling it"]);
+    fails("fn f(a, b) = a\nisosurface { function f }", 2, 14, &["takes 2 argument(s)", "fn f(p)"]);
+    fails("fn f(p) = sphere { }\nisosurface { function f }", 2, 14, &["must return a number", "returns a block"]);
+    fails("fn f(p) = sphere { }\nsphere { material { color f } }", 2, 21, &["must return a color"]);
+    fails("fn f(p) = rand(p.x)\nisosurface { function f }", 1, 11, &["`rand` can't take a value that depends on the point", "noise"]);
+    fails("fn f(p) = fbm(p, p.x)\nisosurface { function f }", 1, 11, &["octaves must be a fixed number"]);
+    fails("fn f(p) = fbm(p, 20)\nisosurface { function f }", 1, 11, &["from 1 to 12"]);
+    fails("fn f(p) = noise(p.x)\nisosurface { function f }", 1, 11, &["takes a point"]);
+    fails("fn f(p) = 1\nisosurface { function f  min <0,0,0> max <1,1,0> }", 2, 1, &["box is flat"]);
+    fails("fn f(p) = (p.x > 0) * 2\nisosurface { function f }", 1, 12, &["cannot apply Mul to a bool that depends on the point and a number", "select(condition, 1, 0)"]);
+    fails("fn f(p) = sphere { if p.x > 0 { radius 1 } }\nisosurface { function f }", 1, 23, &["`if` can't depend on the point", "select(condition, a, b)"]);
+    fails("fn f(p) = select(<1, 2, 3> + p, 1, 2)\nisosurface { function f }", 1, 11, &["condition of `select` must be a bool"]);
+    fails("fn f(p) = 1\nisosurface { function f  min <0,0,0> }", 2, 1, &["needs both `min` and `max`"]);
+}

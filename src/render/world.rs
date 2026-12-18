@@ -159,7 +159,7 @@ impl World {
 
 fn opaque(node: &Node, scene: &Scene) -> bool {
     match node {
-        Node::Primitive { material, .. } | Node::Blob { material, .. } => scene.materials[*material].transmission == 0.0,
+        Node::Primitive { material, .. } | Node::Blob { material, .. } | Node::Isosurface { material, .. } => scene.materials[*material].transmission == 0.0,
         Node::Csg { children, .. } => children.iter().all(|c| opaque(c, scene)),
     }
 }

@@ -9,11 +9,19 @@ the result and iterate.
 - `src/lang/` — language: `lexer` → `parser` (AST in `ast`) → `eval` (variables,
   loops, functions → plain blocks) → `lower` (validates blocks → scene IR).
   `prelude.ray` defines the material presets.
+- `src/func.rs` — runtime functions: a tape of ops over (x, y, z), evaluated
+  as `f64`, `Dual` (gradients → normals) and `Interval` (sound bounds).
+  `src/lang/trace.rs` builds tapes by calling an ordinary `fn` with a
+  symbolic point (`Value::Sym*`), Zig-comptime style: anything not
+  depending on the point folds to constants. A new op needs all three
+  number types, and `intervals_contain_samples` must pass.
 - `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
   intersection returning *segments*, so CSG is set operations on segment
-  lists (POV-Ray's approach). `blob.rs` metaballs, also exact segments. `bsdf.rs` material model, `lights.rs` NEE,
+  lists (POV-Ray's approach). `blob.rs` metaballs, also exact segments.
+  `iso.rs` isosurfaces: interval-arithmetic search, then false position.
+  `bsdf.rs` material model, `lights.rs` NEE,
   `world.rs` BVH, `mod.rs` integrator, `output.rs` tone map + PNG.
 - `src/render/denoise.rs` — OIDN denoising with prefiltered albedo/normal
   guides; `radiance()` records the guides (through mirrors and clear glass).
@@ -79,11 +87,14 @@ lighting and materials before calling a scene done.
 - `~/truck` (Apache-2.0) — NURBS / B-rep kernel for the NURBS phase; usable as a dependency or ported with attribution.
 - `~/povray` (AGPL), `~/sculta` (GPL), `~/openscad` (GPL) — design
   reference only; do not copy code.
+- [Art of Illusion](https://sourceforge.net/p/aoi/code/HEAD/tree/) (GPL,
+  Java) — procedural texture graphs, triangle-mesh and subdivision
+  modelling; design reference only.
 
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. General implicit surfaces: not yet.
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`). Next for isosurfaces: speed (mean-value / derivative intervals), patterns for roughness and other properties.
 3. Poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
 4. Spline patches and NURBS (truck), with high-level builders (loft, revolve, sweep).
 5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.

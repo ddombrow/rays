@@ -2,6 +2,7 @@
 
 pub use glam;
 pub mod lang;
+pub mod func;
 pub mod mesh;
 pub mod render;
 pub mod scene;
