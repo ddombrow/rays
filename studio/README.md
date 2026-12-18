@@ -27,6 +27,12 @@ directory, so never expose it publicly (`tailscale funnel`).
 | Esc | stop rendering |
 | Ctrl+S | save |
 
+The **GPU** box in the toolbar (on by default, remembered by the browser)
+renders with hardware ray tracing (`rays render --gpu`): the whole image
+sharpens pass by pass, many times faster. Curved shapes are traced as fine
+meshes there; untick it for the exact CPU renderer, which fills in row by
+row. Without a usable GPU, renders fall back to the CPU and the log says why.
+
 Click the image to toggle 1:1 pixels. Drag the bar left of the render pane to resize it.
 
 Built with [Topcoat](https://github.com/tokio-rs/topcoat). `src/app.rs` has the page

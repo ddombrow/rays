@@ -70,7 +70,9 @@ the result and iterate.
   Tailwind, Topcoat UI components vendored in `studio/src/components`).
   `editor.js` is the client: highlighting, live check, render controls. The
   render streams over SSE (`/api/events`); `Renderer::render_live` gives it
-  rows as they finish and can be cancelled. Needs `cargo install topcoat-cli`
+  rows as they finish, `GpuRenderer::render_live` passes with the image so
+  far (read back ~4×/s); both can be cancelled. The GPU box picks one
+  (falls back to the CPU); progress is `done`/`total` either way. Needs `cargo install topcoat-cli`
   (Rust 1.99+) for `topcoat asset bundle`; `just serve` does it all.
 - `docs/language.md` — the language reference. **Keep it in sync** with
   `lower.rs` when adding properties or blocks.
@@ -142,7 +144,7 @@ lighting and materials before calling a scene done.
    Next: NURBS (truck).
 5. Renderer: ✅ GPU path tracing on meshes (wgpu ray queries, `--gpu`), ✅ denoising (OIDN).
    Next for the GPU: exact analytic primitives in the shader alongside
-   hardware triangles, adaptive sampling, the studio's live render.
+   hardware triangles, adaptive sampling.
    Then a Cycles-grade BSDF, `.usda`/Blender export for reference renders.
 
 Later: height fields from greyscale images (`height_field`, and images

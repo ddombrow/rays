@@ -1,12 +1,13 @@
 //! One render at a time, running on its own thread. The browser watches it
 //! through `status()` updates and fetches the image as it fills in.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rays::render::{self, Renderer, output};
+use rays::gpu::GpuRenderer;
+use rays::render::{self, Image, Renderer, output};
 use rays::scene::Scene;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -32,8 +33,11 @@ pub struct Status {
     pub file: Option<String>,
     pub width: u32,
     pub height: u32,
-    /// Rows finished, out of `height`.
-    pub rows: u32,
+    /// Progress: rows finished (CPU) or passes (GPU), out of `total`.
+    pub done: u32,
+    pub total: u32,
+    /// What renders it: "CPU" or the GPU's name.
+    pub device: String,
     pub seconds: f64,
     /// Changes whenever the image does.
     pub frame: u64,
@@ -61,7 +65,7 @@ pub struct Output {
 
 impl Default for Renders {
     fn default() -> Self {
-        let status = Status { job: 0, state: State::Idle, file: None, width: 0, height: 0, rows: 0, seconds: 0.0, frame: 0, message: String::new() };
+        let status = Status { job: 0, state: State::Idle, file: None, width: 0, height: 0, done: 0, total: 0, device: String::new(), seconds: 0.0, frame: 0, message: String::new() };
         let job = Job { status, pixels: Vec::new(), exposure: 0.0, started: Instant::now(), cancel: Arc::default() };
         Renders { job: Mutex::new(job), changed: watch::channel(0).0 }
     }
@@ -93,8 +97,9 @@ impl Renders {
         self.job.lock().unwrap().cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Stop whatever is running and start rendering `scene`.
-    pub fn start(self: &Arc<Self>, scene: Scene, base: PathBuf, file: Option<String>, out: Option<Output>) -> u64 {
+    /// Stop whatever is running and start rendering `scene`, on the GPU
+    /// if `gpu` and one with ray tracing is there, else on the CPU.
+    pub fn start(self: &Arc<Self>, scene: Scene, base: PathBuf, file: Option<String>, out: Option<Output>, gpu: bool) -> u64 {
         let cancel = Arc::new(AtomicBool::new(false));
         let (w, h) = (scene.settings.width, scene.settings.height);
         let id = {
@@ -102,7 +107,7 @@ impl Renders {
             j.cancel.store(true, Ordering::Relaxed);
             let id = j.status.job + 1;
             let frame = j.status.frame + 1;
-            j.status = Status { job: id, state: State::Rendering, file, width: w, height: h, rows: 0, seconds: 0.0, frame, message: String::new() };
+            j.status = Status { job: id, state: State::Rendering, file, width: w, height: h, done: 0, total: h, device: String::new(), seconds: 0.0, frame, message: String::new() };
             // keep the old picture under the new one while it fills in
             if j.pixels.len() != (w * h) as usize {
                 j.pixels = vec![DVec3::splat(0.02); (w * h) as usize];
@@ -114,7 +119,7 @@ impl Renders {
         };
         self.bump();
         let me = self.clone();
-        std::thread::spawn(move || me.run(id, scene, base, out, &cancel));
+        std::thread::spawn(move || me.run(id, scene, base, out, gpu, &cancel));
         id
     }
 
@@ -141,22 +146,31 @@ impl Renders {
         });
     }
 
-    fn run(&self, id: u64, scene: Scene, base: PathBuf, out: Option<Output>, cancel: &AtomicBool) {
-        let r = match Renderer::new(&scene, &base) {
-            Ok(r) => r,
-            Err(e) => return self.finish(id, State::Failed, e),
+    fn run(&self, id: u64, scene: Scene, base: PathBuf, out: Option<Output>, gpu: bool, cancel: &AtomicBool) {
+        let mut notes = Vec::new();
+        let rendered = if gpu {
+            match self.render_gpu(id, &scene, &base, cancel) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    notes.push(format!("GPU unavailable ({e}), rendered on the CPU"));
+                    None
+                }
+            }
+        } else {
+            None
         };
-        let w = scene.settings.width as usize;
-        let on_row = |y: u32, row: &[DVec3]| {
-            self.update(id, |j| {
-                j.pixels[y as usize * w..][..w].copy_from_slice(row);
-                j.status.rows += 1;
-            })
+        let rendered = match rendered {
+            Some(r) => r,
+            None => match self.render_cpu(id, &scene, &base, cancel) {
+                Ok(r) => r,
+                Err(e) => return self.finish(id, State::Failed, e),
+            },
         };
-        let Some(mut img) = r.render_live(on_row, cancel) else {
+        let Some(mut img) = rendered else {
             return self.finish(id, State::Stopped, String::new());
         };
-        let mut notes = vec![format!("{:.0}/{} samples per pixel", img.avg_samples, scene.settings.samples)];
+        let device = self.status().device;
+        notes.push(format!("{:.0}/{} samples per pixel on {device}", img.avg_samples, scene.settings.samples));
         if scene.settings.denoise {
             self.update(id, |j| j.status.state = State::Denoising);
             match render::denoise::denoise(&mut img) {
@@ -175,5 +189,39 @@ impl Renders {
         }
         self.update(id, |j| j.pixels = img.pixels);
         self.finish(id, State::Done, notes.join(", "));
+    }
+
+    /// Exact, row by row. Ok(None) if stopped.
+    fn render_cpu(&self, id: u64, scene: &Scene, base: &Path, cancel: &AtomicBool) -> Result<Option<Image>, String> {
+        let r = Renderer::new(scene, base)?;
+        self.update(id, |j| j.status.device = "CPU".into());
+        let w = scene.settings.width as usize;
+        let on_row = |y: u32, row: &[DVec3]| {
+            self.update(id, |j| {
+                j.pixels[y as usize * w..][..w].copy_from_slice(row);
+                j.status.done += 1;
+            })
+        };
+        Ok(r.render_live(on_row, cancel))
+    }
+
+    /// Meshed, a pass (one sample per pixel) at a time over the whole
+    /// image. Err if there is no usable GPU; Ok(None) if stopped.
+    fn render_gpu(&self, id: u64, scene: &Scene, base: &Path, cancel: &AtomicBool) -> Result<Option<Image>, String> {
+        let mut r = GpuRenderer::new(scene, base)?;
+        let name = r.device_name().to_string();
+        self.update(id, |j| {
+            j.status.device = name;
+            j.status.total = scene.settings.samples.max(1);
+        });
+        let on_update = |done: u32, _total: u32, image: Option<Vec<DVec3>>| {
+            self.update(id, |j| {
+                j.status.done = done;
+                if let Some(px) = image {
+                    j.pixels = px;
+                }
+            })
+        };
+        r.render_live(on_update, true, cancel)
     }
 }

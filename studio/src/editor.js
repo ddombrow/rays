@@ -205,9 +205,14 @@ async function save() {
   }
 }
 
+// GPU or CPU rendering, remembered per browser
+const gpu = $("gpu");
+gpu.checked = localStorage.getItem("rays.gpu") !== "0";
+gpu.addEventListener("change", () => localStorage.setItem("rays.gpu", gpu.checked ? "1" : "0"));
+
 async function render(preview) {
   try {
-    const result = await post("/api/render", { file, source: source.value, preview });
+    const result = await post("/api/render", { file, source: source.value, preview, gpu: gpu.checked });
     showCheck(result);
     if (result.error) {
       log("error", result.error.text, result.error);
@@ -284,9 +289,11 @@ events.addEventListener("status", (e) => {
   rendering = s.state === "rendering" || s.state === "denoising";
   $("stop").hidden = !rendering;
   $("busy").hidden = !rendering;
-  $("progress").value = s.height ? (100 * s.rows) / s.height : 0;
-  const what = s.state === "denoising" ? "denoising" : s.state === "rendering" ? `${Math.round((100 * s.rows) / (s.height || 1))}%` : s.state;
-  $("render-status").textContent = s.state === "idle" ? "" : `${what} · ${s.width}×${s.height} · ${s.seconds.toFixed(1)}s`;
+  const percent = s.total ? (100 * s.done) / s.total : 0;
+  $("progress").value = percent;
+  const what = s.state === "denoising" ? "denoising" : s.state === "rendering" ? `${Math.round(percent)}%` : s.state;
+  const on = s.device ? ` · ${s.device}` : "";
+  $("render-status").textContent = s.state === "idle" ? "" : `${what} · ${s.width}×${s.height}${on} · ${s.seconds.toFixed(1)}s`;
   if (s.state !== "idle") {
     wantedFrame = s.frame;
     loadImage();

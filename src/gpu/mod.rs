@@ -10,6 +10,8 @@
 mod funcgen;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3};
@@ -434,11 +436,28 @@ impl<'a> GpuRenderer<'a> {
     /// Render `settings.samples` passes, calling `progress(done, total)`
     /// now and then.
     pub fn render(&mut self, progress: impl Fn(usize, usize)) -> Result<Image, String> {
-        let s = &self.scene.settings;
-        let (w, h) = (s.width, s.height);
-        let total = s.samples.max(1);
+        let on_update = |done: u32, total: u32, _: Option<Vec<DVec3>>| progress(done as usize, total as usize);
+        Ok(self.render_live(on_update, false, &AtomicBool::new(false))?.expect("not cancelled"))
+    }
+
+    /// Render, calling `on_update(passes done, total, image)` as passes
+    /// finish. With `previews`, about four times a second the image so far
+    /// (linear, averaged over the passes done) comes along. Returns None if
+    /// `cancel` was set before the end.
+    pub fn render_live(
+        &mut self,
+        mut on_update: impl FnMut(u32, u32, Option<Vec<DVec3>>),
+        previews: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Image>, String> {
+        let (w, h) = (self.scene.settings.width, self.scene.settings.height);
+        let total = self.scene.settings.samples.max(1);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut shown = Instant::now();
         for i in 0..total {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             self.uniforms.sample = i;
             self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -450,13 +469,31 @@ impl<'a> GpuRenderer<'a> {
             }
             self.queue.submit([encoder.finish()]);
             // wait now and then, so progress is real and the queue stays short
-            if i % 4 == 3 || i + 1 == total {
+            let done = i + 1;
+            if done % 4 == 0 || done == total {
                 self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU: {e}"))?;
-                progress(i as usize + 1, total as usize);
+                let image = if previews && done < total && shown.elapsed().as_secs_f64() > 0.25 {
+                    shown = Instant::now();
+                    Some(self.read(1)?.pixels)
+                } else {
+                    None
+                };
+                on_update(done, total, image);
             }
         }
+        let img = self.read(3)?;
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(format!("GPU render failed: {e}"));
+        }
+        Ok(Some(img))
+    }
 
-        let size = self.accum.size();
+    /// Read the sums back as an image: color only (`planes` 1) or with the
+    /// denoiser guides too (3).
+    fn read(&self, planes: u64) -> Result<Image, String> {
+        let (w, h) = (self.scene.settings.width, self.scene.settings.height);
+        let n = (w * h) as usize;
+        let size = n as u64 * 16 * planes;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size,
@@ -468,27 +505,22 @@ impl<'a> GpuRenderer<'a> {
         self.queue.submit([encoder.finish()]);
         readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU: {e}"))?;
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            return Err(format!("GPU render failed: {e}"));
-        }
         let data = readback.slice(..).get_mapped_range();
         let sums: &[[f32; 4]] = bytemuck::cast_slice(&data);
-        let n = (w * h) as usize;
-        let nf = total as f64;
-        let get = |v: [f32; 4]| DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64) / nf;
         // samples whose radiance wasn't finite were dropped; average the rest
-        let pixels = sums[..n]
+        let pixels: Vec<DVec3> = sums[..n]
             .iter()
             .map(|v| if v[3] > 0.0 { DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64) / v[3] as f64 } else { DVec3::ZERO })
             .collect();
-        Ok(Image {
-            width: w,
-            height: h,
-            pixels,
-            avg_samples: nf,
-            albedo: sums[n..2 * n].iter().map(|v| get(*v)).collect(),
-            normal: sums[2 * n..3 * n].iter().map(|v| get(*v)).collect(),
-        })
+        let passes = self.uniforms.sample as f64 + 1.0;
+        let plane = |k: usize| -> Vec<DVec3> {
+            if (k as u64) < planes {
+                sums[k * n..(k + 1) * n].iter().map(|v| DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64) / passes).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        Ok(Image { width: w, height: h, avg_samples: passes, albedo: plane(1), normal: plane(2), pixels })
     }
 }
 

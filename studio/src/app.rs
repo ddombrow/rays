@@ -108,6 +108,10 @@ async fn home(cx: &Cx) -> Result<impl View> {
                 <span class="flex-1"></span>
                 button(variant: ButtonVariant::Ghost, size: ButtonSize::Sm, attrs: attributes! { id="save" title="Save (Ctrl+S)" },
                     icon(data: iconify_icon!("lucide:save")) "Save" kbd("Ctrl S"))
+                <label class="flex cursor-pointer items-center gap-1.5 px-2 text-sm text-muted-foreground" title="Render on the GPU with hardware ray tracing: much faster, but curved shapes become fine meshes. Off: the exact CPU renderer.">
+                    <input id="gpu" type="checkbox" class="accent-primary" checked=(true) />
+                    "GPU"
+                </label>
                 button(variant: ButtonVariant::Secondary, size: ButtonSize::Sm, attrs: attributes! { id="preview" title="Quick render: half size, 16 samples (Ctrl+Shift+Enter)" },
                     icon(data: iconify_icon!("lucide:eye")) "Preview")
                 button(size: ButtonSize::Sm, attrs: attributes! { id="render" title="Render at full quality and save the PNG (Ctrl+Enter)" },
@@ -260,6 +264,9 @@ struct RenderInput {
     file: Option<String>,
     source: String,
     preview: bool,
+    /// Render on the GPU (falls back to the CPU without one).
+    #[serde(default)]
+    gpu: bool,
 }
 
 #[route(POST "/api/render")]
@@ -286,7 +293,7 @@ async fn render(cx: &Cx, Json(input): Json<RenderInput>) -> Result<Json<CheckRes
         _ => None,
     };
     let warnings = rays::render::warnings(&scene);
-    studio.renders.start(scene, base, input.file, out);
+    studio.renders.start(scene, base, input.file, out, input.gpu);
     Ok(Json(CheckResult { ok: true, summary, warnings, error: None }))
 }
 
