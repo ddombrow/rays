@@ -329,3 +329,10 @@ fn runtime_function_errors() {
     fails("fn f(p) = select(<1, 2, 3> + p, 1, 2)\nisosurface { function f }", 1, 11, &["condition of `select` must be a bool"]);
     fails("fn f(p) = 1\nisosurface { function f  min <0,0,0> }", 2, 1, &["needs both `min` and `max`"]);
 }
+
+#[test]
+fn identical_materials_are_stored_once() {
+    let s = ok("for i in 0..50 { sphere { material { color hsv(i % 5 / 5, 1, 1)  roughness 0 * -1 } } }\nfn f(p) = p.x\nfn g(p) = p.x\nsphere { material { color f } }\nsphere { material { color g } }\nsphere { material { color f  roughness 0.3 } }");
+    // the default, 5 colors (-0 roughness is 0), one function color, one with other roughness
+    assert_eq!(s.materials.len(), 1 + 5 + 2, "{:#?}", s.materials);
+}

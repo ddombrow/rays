@@ -1,5 +1,8 @@
 //! Lowers evaluated blocks into the scene IR, validating every property.
 
+use std::collections::HashMap;
+use std::mem::{discriminant, Discriminant};
+
 use glam::{DMat4, DQuat, DVec3};
 
 use super::error::{suggest, Error, Span};
@@ -23,6 +26,65 @@ pub fn srgb_to_linear(c: DVec3) -> DVec3 {
 
 struct Lowerer {
     scene: Scene,
+    /// Finds an existing identical material in constant time.
+    material_index: HashMap<MaterialKey, usize>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum KeyPart {
+    Bits(u64),
+    Op(Discriminant<crate::func::Op>),
+}
+
+/// Everything that makes a material distinct, as hashable parts: numbers
+/// by their bits (lowering rejects NaN and -0.0 is folded into 0.0, so bits
+/// compare like `==`), and a
+/// color function by its ops. Two materials get the same key exactly when
+/// they are equal.
+#[derive(PartialEq, Eq, Hash)]
+struct MaterialKey(Vec<KeyPart>);
+
+impl MaterialKey {
+    fn of(m: &Material) -> MaterialKey {
+        let mut k = Vec::with_capacity(16);
+        // `+ 0.0` turns -0.0 into 0.0, which `==` treats as equal
+        let num = |k: &mut Vec<KeyPart>, x: f64| k.push(KeyPart::Bits((x + 0.0).to_bits()));
+        let vec = |k: &mut Vec<KeyPart>, v: DVec3| {
+            for x in v.to_array() {
+                num(k, x);
+            }
+        };
+        match &m.color {
+            ColorSource::Solid { color } => {
+                k.push(KeyPart::Bits(0));
+                vec(&mut k, *color);
+            }
+            ColorSource::Checker { a, b, size } => {
+                k.push(KeyPart::Bits(1));
+                vec(&mut k, *a);
+                vec(&mut k, *b);
+                num(&mut k, *size);
+            }
+            ColorSource::Function { func } => {
+                k.push(KeyPart::Bits(2));
+                for op in &func.ops {
+                    k.push(KeyPart::Op(discriminant(op)));
+                    match op {
+                        crate::func::Op::Const(c) => num(&mut k, *c),
+                        crate::func::Op::Powi(_, n) => k.push(KeyPart::Bits(*n as u64)),
+                        _ => {}
+                    }
+                    k.extend(op.args().iter().map(|&a| KeyPart::Bits(a as u64)));
+                }
+                k.extend(func.outputs.iter().map(|&o| KeyPart::Bits(o as u64)));
+            }
+        }
+        for x in [m.metallic, m.roughness, m.transmission, m.ior] {
+            num(&mut k, x);
+        }
+        vec(&mut k, m.emission);
+        MaterialKey(k)
+    }
 }
 
 pub fn lower(root: &Block) -> Result<Scene, Error> {
@@ -35,6 +97,7 @@ pub fn lower(root: &Block) -> Result<Scene, Error> {
             materials: vec![],
             objects: vec![],
         },
+        material_index: HashMap::new(),
     };
     let mut saw_camera = false;
     let default_mat = l.intern(Material::default());
@@ -293,11 +356,14 @@ fn blob_part(b: &Block, world: DMat4) -> Result<BlobPart, Error> {
 
 impl Lowerer {
     fn intern(&mut self, m: Material) -> usize {
-        if let Some(i) = self.scene.materials.iter().position(|x| *x == m) {
+        let key = MaterialKey::of(&m);
+        if let Some(&i) = self.material_index.get(&key) {
             return i;
         }
         self.scene.materials.push(m);
-        self.scene.materials.len() - 1
+        let i = self.scene.materials.len() - 1;
+        self.material_index.insert(key, i);
+        i
     }
 
     fn camera(&mut self, b: &Block) -> Result<(), Error> {
