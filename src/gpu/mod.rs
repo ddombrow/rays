@@ -174,6 +174,24 @@ fn light(l: &Light) -> GpuLight {
     g
 }
 
+/// Open a device on `adapter` that [`GpuRenderer::with_device`] can trace
+/// on: it needs hardware ray queries.
+pub fn open_device(adapter: &wgpu::Adapter, label: &str) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let info = adapter.get_info();
+    if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        return Err(format!("{} ({:?}) has no hardware ray tracing (ray queries)", info.name, info.backend));
+    }
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        required_limits: adapter.limits(),
+        // SAFETY: ray queries are only used as wgpu's own tests do.
+        experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+        ..Default::default()
+    }))
+    .map_err(|e| format!("can't open {}: {e}", info.name))
+}
+
 pub struct GpuRenderer<'a> {
     scene: &'a Scene,
     device: wgpu::Device,
@@ -198,19 +216,24 @@ impl<'a> GpuRenderer<'a> {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU found: {e}"))?;
-        let info = adapter.get_info();
-        if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-            return Err(format!("{} ({:?}) has no hardware ray tracing (ray queries)", info.name, info.backend));
+        let (device, queue) = open_device(&adapter, "rays")?;
+        GpuRenderer::with_device(device, queue, adapter.get_info().name, scene, base_dir)
+    }
+
+    /// Render on a device the caller opened with [`open_device`], e.g. one it
+    /// draws with too: making a device per render is slow, and Vulkan
+    /// instances made on one thread while another uses its own can crash in
+    /// the loader.
+    pub fn with_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        scene: &'a Scene,
+        base_dir: &Path,
+    ) -> Result<GpuRenderer<'a>, String> {
+        if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            return Err(format!("{adapter_name}: the device was opened without ray queries"));
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rays"),
-            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-            required_limits: adapter.limits(),
-            // SAFETY: ray queries are only used as wgpu's own tests do.
-            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-            ..Default::default()
-        }))
-        .map_err(|e| format!("can't open {}: {e}", info.name))?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
         // ---- geometry: every part's triangles, one BLAS per part
@@ -421,7 +444,7 @@ impl<'a> GpuRenderer<'a> {
             uniforms,
             uniform_buf,
             accum,
-            adapter_name: info.name,
+            adapter_name,
             _tlas: tlas,
             _blases: blases,
             triangles,
