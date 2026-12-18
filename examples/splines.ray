@@ -1,0 +1,90 @@
+// Splines and sweeps: a chain hung between posts (links placed along a
+// spline, like Chris Colefax's Link macro), a coiled garden hose, twisted
+// candles and a ribbon (profiles swept along paths, like Gilles Tran's
+// ExtrudeSpline).
+
+settings { width 1280 height 720 samples 128 }
+camera { position <0.2, 1.7, 3.1>  look_at <0, 0.36, 0>  fov 38  aperture 0.01 }
+sun { elevation 38  azimuth -40  strength 3.5  angle 3 }
+sky { zenith #6d8fc4  horizon #dfe6ee  ground #6b6358 }
+
+plane { material { color #b9ab96  roughness 0.85 } }
+
+// ---- a chain between two posts ------------------------------------------
+
+let post = cylinder { from <0, 0, 0>  to <0, 1.05, 0>  radius 0.045  material { color #6b4a2e  roughness 0.7 } }
+let cap = sphere { radius 0.06  material brass }
+for x in [-1.3, 1.3] {
+  post { translate <x, 0, -0.9> }
+  cap { translate <x, 1.07, -0.9> }
+}
+
+// a hanging chain is a catenary: y = a (cosh(x / a) - 1) above its lowest point
+fn cosh(x) = (exp(x) + exp(-x)) / 2
+let a = 1.9
+let hang = []
+for i in 0..21 {
+  let x = -1.27 + 2.54 * i / 20
+  set hang = hang + [<x, 1.0 - a * (cosh(1.27 / a) - cosh(x / a)), -0.9>]
+}
+let chain = spline(hang)
+
+// a link: a torus stretched along y; every other one turned a quarter
+let link = torus { major 0.03  minor 0.0075  scale <1, 1, 1.7>  rotate <90, 0, 0>  material chrome }
+let links = floor(length(chain) / 0.078)
+for i in 0..links {
+  let t = (i + 0.5) / links
+  link { rotate <0, 90 * (i % 2), 0>  orient tangent(chain, t)  translate at(chain, t) }
+}
+
+// ---- a coiled garden hose -------------------------------------------------
+
+let r = 0.018
+let coil = []
+for i in 0..60 {
+  let turn = i / 15                      // four turns, flat on the ground
+  let ang = turn * 360
+  let rad = 0.13 + 0.042 * turn
+  set coil = coil + [<-0.75 + rad * cos(radians(ang)), r + 0.004 * sin(radians(ang * 3)), 0.25 + rad * sin(radians(ang))>]
+}
+// and off toward the post
+set coil = coil + [<-0.45, r, 0.05>, <-0.7, r, -0.35>, <-1.2, r, -0.7>, <-1.27, 0.25, -0.86>]
+let hose = spline(coil)
+sweep { path hose  radius r  sides 12  segments 900  material { color #2f7a35  roughness 0.35 } }
+// the nozzle, pointing back along the hose's start
+let tip = at(hose, 0)
+cone { from tip  to tip - tangent(hose, 0) * 0.08  radius 0.023  top_radius 0.011  material brass }
+
+// ---- twisted candles ----------------------------------------------------
+
+// an eight-pointed star outline
+let star = []
+for i in 0..16 {
+  let ang = radians(i * 22.5)
+  let rr = select(i % 2 == 0, 0.05, 0.034)
+  set star = star + [<rr * cos(ang), rr * sin(ang), 0>]
+}
+let wax = material { color #ede3cf  roughness 0.4 }
+let candle = sweep { path [<0, 0, 0>, <0, 1, 0>]  profile star  twist 270  taper 0.82  segments 120  material wax }
+let wick = cylinder { from <0, 0, 0>  to <0, 0.025, 0>  radius 0.003  material { color #2a2520 } }
+let holder = cylinder { from <0, 0, 0>  to <0, 0.02, 0>  radius 0.075  material brass }
+for c in [[0.42, 0.42, -0.05], [0.62, 0.3, 0.2], [0.8, 0.22, -0.02]] {
+  let base = <c[0], 0.02, c[2]>
+  holder { translate <c[0], 0, c[2]> }
+  candle { scale <1, c[1], 1>  translate base }
+  wick { translate base + <0, c[1], 0> }
+}
+
+// ---- a ribbon -----------------------------------------------------------
+
+let ribbon = []
+for i in 0..13 {
+  let t = i / 12
+  set ribbon = ribbon + [<-0.3 + 0.8 * t, 0.02 + 0.08 * sin(t * 9) * (1 - t), 0.8 - 0.25 * t + 0.1 * cos(t * 7)>]
+}
+sweep {
+  path spline(ribbon)
+  profile spline([<-0.045, 0, 0>, <0, 0.006, 0>, <0.045, 0, 0>])
+  twist 160  segments 300  sides 6
+  material { color #b0182c  roughness 0.3 }
+}

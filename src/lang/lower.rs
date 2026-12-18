@@ -11,8 +11,8 @@ use super::eval::{Block, Item, Value};
 use super::trace::{self, Returns};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "union", "intersection", "difference"];
-const TRANSFORMS: &[&str] = &["translate", "rotate", "scale"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "union", "intersection", "difference"];
+const TRANSFORMS: &[&str] = &["translate", "rotate", "scale", "orient"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
     let f = |v: f64| {
@@ -49,7 +49,14 @@ struct MeshCache {
 }
 
 /// Properties that define a mesh's geometry.
-const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh"];
+const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep"];
+/// Properties that define a sweep's geometry.
+const SWEEP_PARAMS: &[&str] = &["path", "radius", "profile", "sides", "segments", "taper", "twist", "caps"];
+
+/// Blocks that become triangle meshes.
+fn is_mesh_kind(kind: &str) -> bool {
+    kind == "mesh" || kind == "sweep"
+}
 
 /// A mesh being built, in its own space.
 #[derive(Default)]
@@ -98,14 +105,16 @@ impl Geom {
         *self = out;
     }
 
-    /// Area-weighted vertex normals.
+    /// Vertex normals: face normals weighted by the corner angle at the
+    /// vertex, so how quads are split into triangles doesn't matter.
     fn smooth(&mut self) {
         let mut n = vec![DVec3::ZERO; self.positions.len()];
         for t in &self.tris {
-            let [a, b, c] = t.map(|i| self.positions[i as usize]);
-            let face = (b - a).cross(c - a);
-            for i in t {
-                n[*i as usize] += face;
+            let p = t.map(|i| self.positions[i as usize]);
+            let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            for k in 0..3 {
+                let (e1, e2) = (p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]);
+                n[t[k] as usize] += face * e1.angle_between(e2);
             }
         }
         self.normals = n.into_iter().map(|v| v.normalize_or_zero()).collect();
@@ -125,7 +134,11 @@ fn key_value(k: &mut Vec<u64>, v: &Value, cache: &mut MeshCache) {
                 key_value(k, x, cache);
             }
         }
-        Value::Block(b) if b.kind == "mesh" => k.extend([5, mesh_id(b, true, cache) as u64]),
+        Value::Block(b) if is_mesh_kind(&b.kind) => k.extend([5, mesh_id(b, true, cache) as u64]),
+        Value::Spline(s) => {
+            k.extend([7, s.closed as u64, s.points.len() as u64]);
+            k.extend(s.points.iter().flat_map(|p| p.to_array()).map(bits));
+        }
         // anything else fails when the mesh is built, which ends lowering
         _ => k.push(6),
     }
@@ -146,9 +159,10 @@ fn mesh_id(b: &Rc<Block>, with_transforms: bool, cache: &mut MeshCache) -> u32 {
 }
 
 fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
-    let mut k = Vec::new();
+    let params = if b.kind == "sweep" { SWEEP_PARAMS } else { MESH_PARAMS };
+    let mut k = vec![if b.kind == "sweep" { 1000 } else { 1001 }];
     for it in &b.items {
-        let tag = match MESH_PARAMS.iter().position(|p| *p == it.key) {
+        let tag = match params.iter().position(|p| *p == it.key) {
             Some(i) => i as u64,
             None if with_transforms && TRANSFORMS.contains(&it.key.as_str()) => 100 + TRANSFORMS.iter().position(|p| *p == it.key).unwrap() as u64,
             None => continue,
@@ -185,6 +199,178 @@ fn triangle(it: &Item, v: &Value) -> Result<[u32; 3], Error> {
         }
         v => Err(Error::new(it.span, format!("a triangle is three vertex indices <a, b, c>, got a {}", v.type_name()))),
     }
+}
+
+/// The geometry of a `mesh` or `sweep` block, in its own space.
+fn geometry_of(b: &Block) -> Result<Geom, Error> {
+    if b.kind == "sweep" {
+        sweep_geometry(b)
+    } else {
+        mesh_geometry(b)
+    }
+}
+
+/// A positive whole number.
+fn count(it: &Item, min: f64, max: f64) -> Result<usize, Error> {
+    let n = as_num(it)?;
+    if n.fract() != 0.0 || n < min || n > max {
+        return Err(Error::new(it.span, format!("`{}` must be a whole number from {min} to {max}, got {n}", it.key)));
+    }
+    Ok(n as usize)
+}
+
+/// `sweep`: a profile moved along a path, as a mesh.
+fn sweep_geometry(b: &Block) -> Result<Geom, Error> {
+    use crate::spline::{signed_area, triangulate, Spline};
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let Some(pit) = get("path") else {
+        return Err(Error::new(b.span, "`sweep` needs a `path`").hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`"));
+    };
+    let owned;
+    let path: &Spline = match &pit.value {
+        Value::Spline(s) => s,
+        Value::List(l) => {
+            owned = super::eval::spline_from(l, false, pit.span)?;
+            &owned
+        }
+        v => return Err(Error::new(pit.span, format!("`path` must be a spline, got a {}", v.type_name()))
+            .hint("`path spline([<0, 0, 0>, <0, 1, 0>, <1, 2, 0>])`")),
+    };
+    let sides = get("sides").map(|it| count(it, 3.0, 1024.0)).transpose()?;
+    let spans = if path.closed { path.points.len() } else { path.points.len() - 1 };
+    let segments = match get("segments") {
+        Some(it) => count(it, 1.0, 100_000.0)?,
+        None => (12 * spans).clamp(16, 2000),
+    };
+    let taper = match get("taper") {
+        Some(it) => {
+            let t = as_num(it)?;
+            if t < 0.0 {
+                return Err(Error::new(it.span, format!("`taper` is the size at the end of the path (1 = no change), and can't be negative, got {t}")));
+            }
+            t
+        }
+        None => 1.0,
+    };
+    let twist = get("twist").map(as_num).transpose()?.unwrap_or(0.0).to_radians();
+    let caps = match get("caps") {
+        Some(it) => match &it.value {
+            Value::Bool(v) => *v,
+            v => return Err(Error::new(it.span, format!("`caps` must be true or false, got a {}", v.type_name()))),
+        },
+        None => true,
+    };
+
+    // the profile: 2D points, whether it is a closed loop, sharp corners?
+    let (mut prof, closed, sharp): (Vec<(f64, f64)>, bool, bool) = match (get("radius"), get("profile")) {
+        (Some(_), Some(p)) => return Err(Error::new(p.span, "give a sweep either `radius` (a round tube) or `profile`, not both")),
+        (None, None) => {
+            return Err(Error::new(b.span, "`sweep` needs a `radius` (a round tube) or a `profile`")
+                .hint("`radius 0.05`, or `profile [<-0.1, 0, 0>, <0.1, 0, 0>, <0, 0.15, 0>]` (x and y of each corner)"))
+        }
+        (Some(r), None) => {
+            let r = positive(r, as_num(r)?)?;
+            let n = sides.unwrap_or(16);
+            let pts = (0..n).map(|i| {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                (r * a.cos(), r * a.sin())
+            });
+            (pts.collect(), true, false)
+        }
+        (None, Some(p)) => match &p.value {
+            Value::List(l) => {
+                let mut pts = Vec::new();
+                for (i, v) in l.iter().enumerate() {
+                    match v {
+                        Value::Vec(v) if v.is_finite() => pts.push((v.x, v.y)),
+                        v => return Err(Error::new(p.span, format!("`profile` needs corners <x, y, 0>, but item {i} is a {}", v.type_name()))),
+                    }
+                }
+                if pts.len() < 3 {
+                    return Err(Error::new(p.span, format!("a `profile` list is a closed outline and needs at least 3 corners, got {}", pts.len()))
+                        .hint("for a flat strip, use an open spline: `profile spline([<-0.1, 0, 0>, <0.1, 0, 0>])`"));
+                }
+                (pts, true, true)
+            }
+            Value::Spline(s) => {
+                let n = sides.unwrap_or(if s.closed { 24 } else { 8 });
+                let m = if s.closed { n } else { n + 1 };
+                let pts = (0..m).map(|i| {
+                    let q = s.at(i as f64 / n as f64);
+                    (q.x, q.y)
+                });
+                (pts.collect(), s.closed, false)
+            }
+            v => return Err(Error::new(p.span, format!("`profile` must be a list of corners or a spline, got a {}", v.type_name()))),
+        },
+    };
+    if closed {
+        let area = signed_area(&prof);
+        if area.abs() < 1e-18 {
+            return Err(Error::new(get("profile").map(|i| i.span).unwrap_or(b.span), "the profile has no area: its points are all on one line")
+                .hint("give corners as <x, y, 0>: x across the path, y up from it"));
+        }
+        if area < 0.0 {
+            prof.reverse(); // counter-clockwise, so the surface faces out
+        }
+    }
+
+    let frames = path.frames(segments);
+    let rings = if path.closed { segments } else { segments + 1 };
+    let ring = |i: usize, (x, y): (f64, f64)| -> DVec3 {
+        let f = &frames[i];
+        let u = i as f64 / segments as f64;
+        let (sn, cs) = (twist * u).sin_cos();
+        let k = 1.0 + (taper - 1.0) * u;
+        f.p + (f.r * (x * cs - y * sn) + f.s * (x * sn + y * cs)) * k
+    };
+    let mut g = Geom::default();
+    let np = prof.len();
+    let edges = if closed { np } else { np - 1 };
+    // a strip of quads between profile points a and b, along the path
+    let strip = |g: &mut Geom, cols: &[usize]| {
+        let base = g.positions.len() as u32;
+        let w = cols.len() as u32;
+        for i in 0..rings {
+            for &c in cols {
+                g.positions.push(ring(i, prof[c]));
+            }
+        }
+        let steps = segments as u32;
+        for i in 0..steps {
+            let (r0, r1) = (i % rings as u32, (i + 1) % rings as u32);
+            for c in 0..w {
+                let c1 = if c + 1 < w { c + 1 } else if closed && !sharp { 0 } else { continue };
+                let (a, bb) = (base + r0 * w + c, base + r0 * w + c1);
+                let (cc, d) = (base + r1 * w + c1, base + r1 * w + c);
+                g.tris.push([a, bb, cc]);
+                g.tris.push([a, cc, d]);
+            }
+        }
+    };
+    if sharp {
+        for e in 0..edges {
+            strip(&mut g, &[e, (e + 1) % np]);
+        }
+    } else {
+        strip(&mut g, &(0..np).collect::<Vec<_>>());
+    }
+    g.smooth();
+    if caps && closed && !path.closed {
+        let tri = triangulate(&prof);
+        let mut cap = Geom::default();
+        for (i, flip) in [(0, true), (segments, false)] {
+            let base = cap.positions.len() as u32;
+            cap.positions.extend(prof.iter().map(|&p| ring(i, p)));
+            cap.tris.extend(tri.iter().map(|t| {
+                let t = t.map(|k| k + base);
+                if flip { [t[0], t[2], t[1]] } else { t }
+            }));
+        }
+        cap.smooth(); // each cap is flat, so this is its face normal
+        g.append(cap, &DMat4::IDENTITY);
+    }
+    Ok(g)
 }
 
 /// Build a mesh block's geometry in its own space (its transforms not
@@ -225,9 +411,9 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
                     v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
                 }
             }
-            "mesh" => match &it.value {
-                Value::Block(c) if c.kind == "mesh" => children.push(c.clone()),
-                _ => return Err(Error::new(it.span, "`mesh` inside `mesh` must be a mesh block")),
+            "mesh" | "sweep" => match &it.value {
+                Value::Block(c) if is_mesh_kind(&c.kind) => children.push(c.clone()),
+                _ => return Err(Error::new(it.span, format!("`{}` inside `mesh` must be a block", it.key))),
             },
             _ => {}
         }
@@ -252,7 +438,9 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
             return Err(Error::new(m.span, "a mesh inside another mesh can't have its own material")
                 .hint("the whole mesh shares one: move `material` up to the outer `mesh`, or put the meshes in a `union`"));
         }
-        let child = mesh_geometry(&c)?;
+        let params = if c.kind == "sweep" { SWEEP_PARAMS } else { MESH_PARAMS };
+        check_keys(&c, &[params, TRANSFORMS].concat(), false)?;
+        let child = geometry_of(&c)?;
         g.append(child, &transforms(&c)?);
     }
     if g.tris.is_empty() {
@@ -496,6 +684,13 @@ fn transforms(b: &Block) -> Result<DMat4, Error> {
                         * DQuat::from_rotation_x(r.x.to_radians()),
                 )
             }
+            "orient" => {
+                let d = as_vec(it)?;
+                if d.length() < 1e-12 {
+                    return Err(Error::new(it.span, "`orient` needs a direction, got <0, 0, 0>"));
+                }
+                DMat4::from_quat(rot_y_to(d))
+            }
             "scale" => {
                 let s = as_vec_or_num(it)?;
                 if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 {
@@ -620,7 +815,7 @@ impl Lowerer {
         let mesh = match self.meshes.scene_mesh.get(&id) {
             Some(&i) => i,
             None => {
-                let g = mesh_geometry(b)?;
+                let g = geometry_of(b)?;
                 let f = |v: &DVec3| [v.x as f32, v.y as f32, v.z as f32];
                 self.scene.meshes.push(Mesh {
                     positions: g.positions.iter().map(f).collect(),
@@ -892,6 +1087,7 @@ impl Lowerer {
             "blob" => &["reach", "sphere", "cylinder"],
             "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
             "mesh" => MESH_PARAMS,
+            "sweep" => SWEEP_PARAMS,
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();
@@ -936,7 +1132,7 @@ impl Lowerer {
         if b.kind == "isosurface" {
             return isosurface(b, world, mat);
         }
-        if b.kind == "mesh" {
+        if is_mesh_kind(&b.kind) {
             return self.mesh(b, world, mat);
         }
 

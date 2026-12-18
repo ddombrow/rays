@@ -50,6 +50,11 @@ difference {
   stored copy, and meshes merge into bigger meshes, so a prairie of
   millions of grass blades (after Gilles Tran's MakeGrass) compiles in a
   second and fits in about 120 MB. See `examples/prairie.ray`.
+- **Splines and sweeps:** `spline([...])` curves with `at`, `tangent` and
+  `orient` for placing things along them (chains, after Chris Colefax's
+  Link macro), and `sweep` to move a profile along a path, with taper and
+  twist (hoses, cables, mouldings, ribbons; after Gilles Tran's
+  ExtrudeSpline). See `examples/splines.ray`.
 - **Renderer:** unidirectional path tracing with next-event estimation and
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
@@ -69,6 +74,8 @@ difference {
 ![Random-walk pipes after Gilles Tran's MadPipe](docs/images/pipes.png)
 
 ![A prairie of mesh grass after Gilles Tran's MakeGrass](docs/images/prairie.png)
+
+![A chain, a hose, twisted candles and a ribbon, from splines and sweeps](docs/images/splines.png)
 
 ## Getting started
 
@@ -94,7 +101,8 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
-4. Spline patches and NURBS, with loft, revolve and sweep builders
+4. Splines and sweeps (✅); next, spline patches and NURBS, with loft and
+   revolve builders
 5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
 
 ## License

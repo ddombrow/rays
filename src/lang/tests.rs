@@ -504,3 +504,110 @@ fn copies_share_items_but_override_in_order() {
     assert_eq!(transform(&s.objects[1]).w_axis.x, 1.0);
     assert_eq!(transform(&s.objects[2]).x_axis.x, 5.0);
 }
+
+// ---- splines and sweeps --------------------------------------------------
+
+fn v3(p: [f32; 3]) -> DVec3 {
+    DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+}
+
+#[test]
+fn spline_builtins() {
+    // a straight spline is measured exactly, and moves at constant speed
+    assert!((num("length(spline([<0, 0, 0>, <0, 0, 3>]))") - 3.0).abs() < 1e-9);
+    assert!((num("at(spline([<0, 0, 0>, <4, 0, 0>]), 0.25).x") - 1.0).abs() < 1e-9);
+    assert!((num("tangent(spline([<0, 0, 0>, <0, 2, 0>]), 0.5).y") - 1.0).abs() < 1e-9);
+    // it passes through its points; ends clamp, closed loops wrap
+    assert!((num("at(spline([<0, 0, 0>, <1, 1, 0>, <2, 0, 0>]), 1).x") - 2.0).abs() < 1e-12);
+    assert!((num("at(spline([<0, 0, 0>, <1, 0, 0>]), 7).x") - 1.0).abs() < 1e-12);
+    let s = "spline([<1, 0, 0>, <0, 0, 1>, <-1, 0, 0>, <0, 0, -1>], true)";
+    assert!((num(&format!("at({s}, 1.25).x")) - num(&format!("at({s}, 0.25).x"))).abs() < 1e-12);
+    // `orient` turns +Y to the direction
+    let sc = ok("cylinder { orient <1, 0, 0> }");
+    let m = transform(&sc.objects[0]);
+    assert!(m.transform_vector3(DVec3::Y).normalize().abs_diff_eq(DVec3::X, 1e-9));
+}
+
+#[test]
+fn spline_errors() {
+    fails("let s = spline([<0, 0, 0>])", 1, 9, &["at least 2 different points, got 1"]);
+    fails("let s = spline([<0, 0, 0>, <0, 0, 0>])", 1, 9, &["at least 2 different points, got 1"]);
+    fails("let s = spline([<0, 0, 0>, <1, 0, 0>], true)", 1, 9, &["closed spline needs at least 3"]);
+    fails("let s = spline([<0, 0, 0>, 1])", 1, 9, &["item 1 is a number"]);
+    fails("let s = spline(<0, 0, 0>)", 1, 9, &["needs a list of points"]);
+    fails("let s = spline([<0, 0, 0>, <1, 0, 0>], 1)", 1, 9, &["true or false"]);
+    fails("let p = at([<0, 0, 0>], 0.5)", 1, 9, &["`at` needs a spline first", "let path = spline"]);
+    fails("sphere { orient <0, 0, 0> }", 1, 10, &["needs a direction"]);
+}
+
+#[test]
+fn sweep_tube() {
+    // a tube of radius 0.5 straight up from the origin, 2 long
+    let s = ok("sweep { path [<0, 0, 0>, <0, 2, 0>]  radius 0.5  sides 8  segments 4 }");
+    let m = &s.meshes[0];
+    let sides = 5 * 8;
+    assert_eq!(m.positions.len(), sides + 2 * 8, "5 rings of 8, plus a cap at each end");
+    assert_eq!(m.triangles.len(), 4 * 8 * 2 + 2 * 6);
+    for (p, n) in m.positions[..sides].iter().zip(&m.normals) {
+        let (p, n) = (v3(*p), v3(*n));
+        let radial = DVec3::new(p.x, 0.0, p.z);
+        assert!((radial.length() - 0.5).abs() < 1e-6, "on the tube: {p}");
+        assert!(n.dot(radial.normalize()) > 0.999, "normal {n} faces out at {p}");
+    }
+    // flat caps facing out of each end
+    for (p, n) in m.positions[sides..].iter().zip(&m.normals[sides..]) {
+        let want = if p[1] < 1.0 { -DVec3::Y } else { DVec3::Y };
+        assert!(v3(*n).abs_diff_eq(want, 1e-6), "cap normal {n:?} at {p:?}");
+    }
+    // the triangles' winding agrees with the normals
+    for t in &m.triangles {
+        let [a, b, c] = t.map(|i| v3(m.positions[i as usize]));
+        let face = (b - a).cross(c - a);
+        assert!(face.dot(v3(m.normals[t[0] as usize])) > 0.0);
+    }
+}
+
+#[test]
+fn sweep_profiles() {
+    // a square profile keeps sharp corners: every side normal is axis-aligned
+    let s = ok("sweep { path [<0, 0, 0>, <0, 0, 3>]  profile [<-1, -1, 0>, <1, -1, 0>, <1, 1, 0>, <-1, 1, 0>]  caps false }");
+    for n in &s.meshes[0].normals {
+        let n = v3(*n);
+        assert!((n.abs().max_element() - 1.0).abs() < 1e-6, "{n}");
+    }
+    // clockwise corners are turned around, so the surface still faces out
+    let s = ok("sweep { path [<0, 0, 0>, <0, 0, 3>]  profile [<-1, 1, 0>, <1, 1, 0>, <1, -1, 0>, <-1, -1, 0>]  caps false }");
+    for (p, n) in s.meshes[0].positions.iter().zip(&s.meshes[0].normals) {
+        assert!(v3(*n).dot(DVec3::new(p[0] as f64, p[1] as f64, 0.0)) > 0.0);
+    }
+    // taper and twist: the end ring is a quarter turned and half the size
+    let s = ok("sweep { path [<0, 0, 0>, <0, 0, 1>]  profile [<1, 0, 0>, <0, 1, 0>, <-1, 0, 0>]  taper 0.5  twist 90  segments 2  caps false }");
+    let end: Vec<DVec3> = s.meshes[0].positions.iter().map(|p| v3(*p)).filter(|p| p.z > 0.99).collect();
+    assert!(end.iter().any(|p| p.abs_diff_eq(DVec3::new(0.0, 0.5, 1.0), 1e-6)), "{end:?}");
+    // a closed path has no caps and no seam
+    let s = ok("sweep { path spline([<1, 0, 0>, <0, 0, 1>, <-1, 0, 0>, <0, 0, -1>], true)  radius 0.1  sides 6  segments 30 }");
+    assert_eq!(s.meshes[0].positions.len(), 30 * 6);
+    // an open profile spline is a ribbon: no caps
+    let s = ok("sweep { path [<0, 0, 0>, <0, 0, 1>]  profile spline([<-1, 0, 0>, <1, 0, 0>])  sides 4  segments 3 }");
+    assert_eq!(s.meshes[0].triangles.len(), 3 * 4 * 2);
+    // sweeps merge into meshes, and copies share
+    let s = ok("let t = sweep { path [<0, 0, 0>, <0, 1, 0>]  radius 0.1 }\nmesh { t {}  t { translate <1, 0, 0> } }\nt { translate <5, 0, 0> }\nt {}");
+    assert_eq!(s.meshes.len(), 2);
+}
+
+#[test]
+fn sweep_errors() {
+    fails("sweep { radius 1 }", 1, 1, &["`sweep` needs a `path`"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>] }", 1, 1, &["needs a `radius`", "`profile`"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  profile [] }", 1, 48, &["not both"]);
+    fails("sweep { path 3  radius 1 }", 1, 9, &["`path` must be a spline"]);
+    fails("sweep { path [<0, 0, 0>]  radius 1 }", 1, 9, &["at least 2 different points"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  profile [<0, 0, 0>, <1, 0, 0>] }", 1, 38, &["at least 3 corners", "open spline"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  profile [<0, 0, 0>, <1, 0, 0>, <2, 0, 0>] }", 1, 38, &["no area"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  taper -1 }", 1, 48, &["can't be negative"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  sides 2 }", 1, 48, &["whole number from 3"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  segments 1.5 }", 1, 48, &["whole number"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  caps 1 }", 1, 48, &["true or false"]);
+    fails("sweep { path [<0, 0, 0>, <1, 0, 0>]  raduis 1 }", 1, 38, &["did you mean `radius`"]);
+    fails("mesh { sweep { path [<0, 0, 0>, <1, 0, 0>]  radius 1  segmens 3 } }", 1, 55, &["did you mean `segments`"]);
+}

@@ -125,6 +125,9 @@ is a property whose value starts with parentheses.
 | `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
 | `step(edge, x)` | 0 if `x < edge`, else 1 |
 | `trace(shape, from, dir)` | where a ray first hits a shape (see below) |
+| `spline(points)`, `spline(points, true)` | a smooth curve through a list of points; `true` closes it into a loop (see [Splines](#splines-and-sweeps)) |
+| `at(s, t) tangent(s, t)` | the point, and the unit direction, a fraction `t` (0..1) of the way along spline `s` |
+| `length(s)` | a spline's length |
 
 ### Dropping things onto shapes: `trace`
 
@@ -208,10 +211,11 @@ sphere_light { center <2, 3, 1>  radius 0.25  power 1000  color #fff }
 ## Geometry
 
 All shapes accept `material`, and the transforms `translate <v>`,
-`rotate <x°, y°, z°>` and `scale <v>` (or `scale s`). Transforms apply **in
-the order written**, after the shape is built, around the world origin. So
-to spin something in place, rotate before translating. `rotate` applies X,
-then Y, then Z.
+`rotate <x°, y°, z°>`, `scale <v>` (or `scale s`) and `orient <dir>`.
+Transforms apply **in the order written**, after the shape is built, around
+the world origin. So to spin something in place, rotate before translating.
+`rotate` applies X, then Y, then Z. `orient <dir>` turns the shape's +Y axis
+to point along `dir` (handy with `tangent`, below).
 
 | shape | properties (defaults) |
 |---|---|
@@ -381,6 +385,69 @@ for i in 0..1000 { patch { translate <i % 40, 0, floor(i / 40)> } }   // a milli
 
 Meshes inside a mesh can't have their own `material`. See
 `examples/prairie.ray` for a full meadow.
+
+### Splines and sweeps
+
+A **spline** is a smooth curve through points. It is a value, like a list:
+
+```
+let path = spline([<0, 0, 0>, <1, 0.5, 0>, <2, 0, 1>, <3, 1, 1>])
+let ring = spline([<1, 0, 0>, <0, 0, 1>, <-1, 0, 0>, <0, 0, -1>], true)   // a closed loop
+
+at(path, 0.5)          // the point halfway along (by distance)
+tangent(path, 0.5)     // the direction of travel there (unit length)
+length(path)           // how long it is
+```
+
+The curve passes through every point without overshooting (centripetal
+Catmull–Rom). `t` runs from 0 to 1 **by distance**, so equal steps of `t`
+are equal steps along the curve; on a loop it wraps around. To place
+things along a curve, combine `at`, `tangent` and `orient`:
+
+```
+// a chain: links along the curve, every other one turned a quarter
+let link = torus { major 0.03  minor 0.0075  scale <1, 1, 1.7>  rotate <90, 0, 0> }
+let n = floor(length(path) / 0.078)
+for i in 0..n {
+  let t = (i + 0.5) / n
+  link { rotate <0, 90 * (i % 2), 0>  orient tangent(path, t)  translate at(path, t) }
+}
+```
+
+A **sweep** moves a 2D outline (the profile) along a path and makes the
+surface it leaves behind: tubes, cables, hoses, mouldings, twisted
+columns, ribbons. It is a mesh, so copies are cheap and sweeps can go
+inside a `mesh`.
+
+```
+sweep { path path  radius 0.05  material rubber }          // a tube
+
+sweep {                                                     // a twisted, tapering star
+  path [<0, 0, 0>, <0, 1, 0>]
+  profile [<0.3, 0, 0>, <0.1, 0.1, 0>, <0, 0.3, 0>, <-0.1, 0.1, 0>, <-0.3, 0, 0>, <-0.1, -0.1, 0>, <0, -0.3, 0>, <0.1, -0.1, 0>]
+  twist 180  taper 0.3
+}
+```
+
+| property | |
+|---|---|
+| `path` | a spline (or a list of points, made into one) |
+| `radius r` | a round profile: a tube |
+| `profile [<x, y, 0>, ...]` | a closed outline with sharp corners: x is across the path, y is "up" |
+| `profile spline(...)` | a smooth outline; a closed spline is a smooth solid, an open one a curved strip (a ribbon) |
+| `sides` | points around a round or spline profile (16 for `radius`, 24 for a closed spline, 8 for an open one) |
+| `segments` | steps along the path (12 per span between path points, at least 16) |
+| `taper` | the profile's size at the end of the path, relative to the start (default 1) |
+| `twist` | degrees the profile turns from start to end (default 0) |
+| `caps` | close the ends of an open path with flat faces (default `true`) |
+
+- The profile is carried along without spinning (rotation-minimizing
+  frames). Its y axis starts as close to world up as it can, so a sweep
+  along a flat path keeps its profile upright.
+- On a closed path, keep `taper` at 1 and `twist` a multiple of 360, or
+  the ends won't meet.
+- Raise `segments` for long paths with tight bends: a sweep is made of
+  straight pieces.
 
 ## Materials
 

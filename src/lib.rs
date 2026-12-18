@@ -6,4 +6,5 @@ pub mod func;
 pub mod mesh;
 pub mod render;
 pub mod scene;
+pub mod spline;
 pub mod view;

@@ -21,6 +21,8 @@ pub enum Value {
     List(Rc<Vec<Value>>),
     Block(Rc<Block>),
     Func(Rc<Func>),
+    /// A smooth curve through points, from `spline(...)`.
+    Spline(Rc<crate::spline::Spline>),
     /// A number that depends on the point, while tracing a runtime
     /// function: an instruction index (see `trace`).
     Sym(u32),
@@ -108,6 +110,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Block(_) => "block",
             Value::Func(_) => "function",
+            Value::Spline(_) => "spline",
             Value::Sym(_) => "number that depends on the point",
             Value::SymVec(_) => "vector that depends on the point",
             Value::SymBool(_) => "bool that depends on the point",
@@ -118,13 +121,14 @@ impl Value {
 /// Every block kind the language knows. Lowering validates their contents.
 pub const BLOCK_KINDS: &[&str] = &[
     "camera", "sky", "settings", "point_light", "sun", "sphere_light", "material", "sphere", "box",
-    "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "union", "intersection", "difference", "checker",
+    "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "union", "intersection", "difference", "checker",
 ];
 
 pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
     "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "select", "step", "trace",
+    "spline", "at", "tangent",
 ];
 
 /// Lexically scoped variables: a stack of frames shared with child scopes,
@@ -665,6 +669,32 @@ pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> DVec3 {
     DVec3::new(r, g, b) + DVec3::splat(v - c)
 }
 
+/// A spline through a list of points (repeats dropped).
+pub fn spline_from(l: &[Value], closed: bool, span: Span) -> Result<crate::spline::Spline, Error> {
+    let mut pts: Vec<DVec3> = Vec::with_capacity(l.len());
+    for (i, p) in l.iter().enumerate() {
+        match p {
+            Value::Vec(v) if v.is_finite() => {
+                // repeated points add nothing and would stall the curve
+                if pts.last() != Some(v) {
+                    pts.push(*v)
+                }
+            }
+            Value::Vec(_) => return Err(Error::new(span, format!("point {i} of the spline is infinite or not a number"))),
+            v => return Err(Error::new(span, format!("a spline needs points <x, y, z>, but item {i} is a {}", v.type_name()))),
+        }
+    }
+    if closed && pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    let need = if closed { 3 } else { 2 };
+    if pts.len() < need {
+        let kind = if closed { "a closed" } else { "an open" };
+        return Err(Error::new(span, format!("{kind} spline needs at least {need} different points, got {}", pts.len())));
+    }
+    Ok(crate::spline::Spline::new(pts, closed))
+}
+
 fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
     if a.iter().any(trace::is_sym) {
         return trace::builtin(name, a, span);
@@ -744,7 +774,35 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
         }
         "length" => {
             arity(1)?;
-            Value::Num(v(0)?.length())
+            match &a[0] {
+                Value::Spline(s) => Value::Num(s.length()),
+                _ => Value::Num(v(0)?.length()),
+            }
+        }
+        "spline" => {
+            if a.is_empty() || a.len() > 2 {
+                return Err(Error::new(span, format!("`spline` takes a list of points and optionally `true` for a closed loop, got {} arguments", a.len()))
+                    .hint("`spline([<0, 0, 0>, <1, 1, 0>, <2, 0, 0>])`, or `spline(points, true)` for a loop"));
+            }
+            let closed = match a.get(1) {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(v) => return Err(Error::new(span, format!("the second argument of `spline` says whether it is a closed loop: true or false, got a {}", v.type_name()))),
+            };
+            let Value::List(l) = &a[0] else {
+                return Err(Error::new(span, format!("`spline` needs a list of points, got a {}", a[0].type_name()))
+                    .hint("`spline([<0, 0, 0>, <1, 1, 0>, <2, 0, 0>])`"));
+            };
+            Value::Spline(Rc::new(spline_from(l, closed, span)?))
+        }
+        "at" | "tangent" => {
+            arity(2)?;
+            let Value::Spline(s) = &a[0] else {
+                return Err(Error::new(span, format!("`{name}` needs a spline first, got a {}", a[0].type_name()))
+                    .hint(format!("`{name}(path, 0.5)`, where `let path = spline([...])`")));
+            };
+            let t = n(1)?;
+            Value::Vec(if name == "at" { s.at(t) } else { s.tangent(t) })
         }
         "normalize" => {
             arity(1)?;
