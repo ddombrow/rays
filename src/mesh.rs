@@ -1,6 +1,6 @@
 //! Turns the scene IR into triangle meshes (via Manifold for CSG), for the
-//! interactive viewer and, later, mesh export. The path tracer never uses
-//! this: it intersects the exact shapes.
+//! interactive viewer, the GPU path tracer (`gpu`) and, later, mesh export.
+//! The CPU path tracer never uses this: it intersects the exact shapes.
 
 use std::collections::HashMap;
 
@@ -68,7 +68,10 @@ fn blob(reach: f64, parts: &[BlobPart]) -> Manifold {
 /// Mesh an isosurface in its own space, closed off by its box.
 fn isosurface(func: &Func, threshold: f64, lo: DVec3, hi: DVec3) -> Manifold {
     let size = hi - lo;
-    let edge = size.max_element() / 128.0;
+    // 128 cells along the longest side, but at least 4 across the thinnest
+    // (a wide, flat ground needs them), up to about 8M cells in all
+    let edge = (size.max_element() / 128.0).min(size.min_element() / 4.0);
+    let edge = edge.max((size.x * size.y * size.z / 8.0e6).cbrt());
     // positive inside: below the threshold and within the box
     let f = |x, y, z| {
         let p = DVec3::new(x, y, z);
@@ -78,6 +81,43 @@ fn isosurface(func: &Func, threshold: f64, lo: DVec3, hi: DVec3) -> Manifold {
     };
     let pad = DVec3::splat(edge * 2.0);
     Manifold::from_sdf(f, ((lo - pad).to_array(), (hi + pad).to_array()), edge, 0.0, edge * 0.01)
+}
+
+/// A top-level plane as a graded grid: cells of 0.25 m at its origin,
+/// growing by 15% a step out to `extent`. Small triangles near the scene
+/// keep ray hits there precise (in f32, error grows with the size of a
+/// triangle's coordinates); the grid has no T-junctions, so no cracks.
+fn plane_grid(transform: &DMat4, material: usize, object: usize, extent: f64) -> MeshPart {
+    let mut half = vec![0.0];
+    let (mut x, mut step) = (0.0, 0.25);
+    while x < extent {
+        x = (x + step).min(extent);
+        half.push(x);
+        step *= 1.15;
+    }
+    let coords: Vec<f64> = half.iter().skip(1).rev().map(|v| -v).chain(half.iter().copied()).collect();
+    let n = coords.len();
+    let normal = transform.inverse().transpose().transform_vector3(DVec3::Y).normalize();
+    let mut part = MeshPart { positions: vec![], normals: vec![], indices: vec![], material, object, instances: vec![] };
+    for &z in &coords {
+        for &x in &coords {
+            let p = transform.transform_point3(DVec3::new(x, 0.0, z));
+            part.positions.push([p.x as f32, p.y as f32, p.z as f32]);
+            part.normals.push([normal.x as f32, normal.y as f32, normal.z as f32]);
+        }
+    }
+    let flip = transform.determinant() < 0.0;
+    for j in 0..n as u32 - 1 {
+        for i in 0..n as u32 - 1 {
+            let (v00, v10, v01, v11) = (j * n as u32 + i, j * n as u32 + i + 1, (j + 1) * n as u32 + i, (j + 1) * n as u32 + i + 1);
+            // counter-clockwise seen from +Y
+            let tris = [[v00, v01, v10], [v10, v01, v11]];
+            for [a, b, c] in tris {
+                part.indices.extend(if flip { [a, c, b] } else { [a, b, c] });
+            }
+        }
+    }
+    part
 }
 
 /// A scene mesh as drawable triangles: its own normals if it has them,
@@ -207,6 +247,10 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
             }
             continue;
         }
+        if let Node::Primitive { shape: Shape::Plane, transform, material, .. } = obj {
+            parts.push(plane_grid(transform, *material, oi, detail.plane_extent));
+            continue;
+        }
         let first = parts.len();
         let mut mesher = Mesher { detail, meshes: &scene.meshes, id_material: Vec::new() };
         let solid = mesher.node(obj);
@@ -258,6 +302,26 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planes_are_graded_grids_facing_up() {
+        let scene = crate::lang::compile("plane { }").unwrap();
+        let parts = mesh_scene(&scene, &Detail::default());
+        assert_eq!(parts.len(), 1);
+        let p = &parts[0];
+        assert!(p.positions.iter().all(|v| v[1] == 0.0));
+        let reach = p.positions.iter().map(|v| v[0].abs().max(v[2].abs())).fold(0f32, f32::max);
+        assert_eq!(reach as f64, Detail::default().plane_extent);
+        for t in p.indices.chunks(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| DVec3::from_array(p.positions[i as usize].map(|x| x as f64)));
+            let n = (b - a).cross(c - a);
+            assert!(n.y > 0.0, "counter-clockwise from above");
+            // near the origin, triangles are small
+            if a.length() < 1.0 {
+                assert!((b - a).length() < 0.5);
+            }
+        }
+    }
 
     #[test]
     fn blob_mesh_matches_the_surface() {

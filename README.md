@@ -71,6 +71,10 @@ difference {
   MIS, a metal/glass/plastic material model, sun, point and sphere lights,
   HDRI skies, depth of field, adaptive sampling, and
   [Open Image Denoise](https://www.openimagedenoise.org/).
+- **GPU rendering:** `rays render --gpu` path-traces on GPUs with hardware ray
+  tracing (Vulkan ray queries, via wgpu), many times faster. It traces the
+  scene as triangle meshes, so curved shapes are approximated; the CPU
+  renderer stays the exact reference.
 - **Studio:** a browser editor in the style of the old POV-Ray editor, with
   live error checking and a render window that fills in as it renders,
   built with [Topcoat](https://github.com/tokio-rs/topcoat). See
@@ -105,6 +109,7 @@ that platform.
 just setup                  # fetch Open Image Denoise (checksum-verified)
 just render showcase        # examples/showcase.ray -> examples/showcase.png
 just preview blob           # quick half-size look
+just render prairie --gpu   # on the GPU (hardware ray tracing)
 just check my.ray           # validate without rendering
 just view my.ray            # live 3D preview window
 just serve                  # browser editor on http://127.0.0.1:3000
@@ -120,7 +125,8 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS
-5. GPU rendering, a Cycles-grade BSDF, and `.usda`/Blender export
+5. GPU rendering (✅, on meshes; next, exact primitives on the GPU too), a
+   Cycles-grade BSDF, and `.usda`/Blender export
 
 ## License
 

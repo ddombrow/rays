@@ -45,6 +45,20 @@ the result and iterate.
   (wrong parameter name), so the beauty pass uses the C API directly.
 - `src/mesh.rs` — scene → triangle meshes via Manifold (`manifold3d`);
   per-triangle materials come from Manifold's original-ID tracking.
+  Top-level planes become graded grids (fine near the origin), not one
+  huge square: f32 ray hits are only precise on small coordinates.
+- `src/gpu/` — `rays render --gpu`: path tracing with wgpu hardware ray
+  queries (Vulkan). wgpu builds only triangle acceleration structures, so
+  the scene goes through `mesh_scene` (one BLAS per part, TLAS instances
+  for placements; light bodies get their own instance mask so shadow rays
+  skip them). `trace.wgsl` ports `render::radiance`, `bsdf`, `lights` and
+  `sky` to f32: **change them together**. `funcgen.rs` compiles color
+  functions (tapes) to WGSL, noise included (64-bit hash in u32 pairs).
+  f32 pitfalls met so far: GPU `cos` near 0 (precompute 1 − cos in f64 on
+  the host), hit points on either side of y = 0 (checker cells: evaluate
+  patterns just outside), offsets that must grow with coordinate size.
+  No adaptive sampling yet. `gpu::tests` compares against the CPU and
+  skips itself without a GPU.
 - `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,
   reload on save, `--screenshot` for headless-ish checks. Approximate on
   purpose: metals are flattened (no environment map), glass is just
@@ -74,7 +88,7 @@ just view scene.ray       # interactive window for the human; reloads on save
 just serve                # browser editor for the human, on 127.0.0.1:3000
 just tailnet              # same, shared on the tailnet via `tailscale serve`
 just preview scene.ray    # quick look (half size, 16 spp)
-just render scene.ray     # full quality → scene.png
+just render scene.ray     # full quality → scene.png (add --gpu for the GPU)
 just test                 # unit tests
 ```
 
@@ -126,7 +140,10 @@ lighting and materials before calling a scene done.
    `revolve` (lathe) and `loft` (skin through outlines); `examples/lathe.ray`.
    Bicubic Bézier `patch`; `examples/teapot.ray`.
    Next: NURBS (truck).
-5. Renderer: GPU (wgpu), denoising (OIDN), Cycles-grade BSDF, `.usda`/Blender export for reference renders.
+5. Renderer: ✅ GPU path tracing on meshes (wgpu ray queries, `--gpu`), ✅ denoising (OIDN).
+   Next for the GPU: exact analytic primitives in the shader alongside
+   hardware triangles, adaptive sampling, the studio's live render.
+   Then a Cycles-grade BSDF, `.usda`/Blender export for reference renders.
 
 Later: height fields from greyscale images (`height_field`, and images
 readable inside runtime functions); volumetric media with runtime-function

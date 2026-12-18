@@ -17,4 +17,7 @@ rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 smallvec = { version = "1.16.6", features = ["union", "const_generics"] }
+wgpu = { version = "28", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
 three-d = { version = "0.19.0", features = ["window"] }

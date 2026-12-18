@@ -23,6 +23,9 @@ RENDER OPTIONS:
   -w, --width <n>           image width (height keeps the aspect ratio)
       --height <n>          image height
   -p, --preview             quick look: 1/2 size, 16 samples
+  -g, --gpu                 render on the GPU (hardware ray tracing): the
+                            scene is meshed, so curves are approximated;
+                            every pixel takes all samples (no adaptivity)
   -q, --quiet               no progress output
 ";
 
@@ -36,6 +39,7 @@ struct Args {
     width: Option<u32>,
     height: Option<u32>,
     preview: bool,
+    gpu: bool,
     quiet: bool,
     screenshot: Option<PathBuf>,
 }
@@ -46,7 +50,7 @@ fn parse_args() -> Result<Args, String> {
     if cmd == "-h" || cmd == "--help" || cmd == "help" {
         return Err(String::new());
     }
-    let mut a = Args { cmd, input: PathBuf::new(), output: None, samples: None, noise: None, denoise: None, width: None, height: None, preview: false, quiet: false, screenshot: None };
+    let mut a = Args { cmd, input: PathBuf::new(), output: None, samples: None, noise: None, denoise: None, width: None, height: None, preview: false, gpu: false, quiet: false, screenshot: None };
     let mut input = None;
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
@@ -61,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
             "-w" | "--width" => a.width = Some(num(val(&arg)?, &arg)?),
             "--height" => a.height = Some(num(val(&arg)?, &arg)?),
             "-p" | "--preview" => a.preview = true,
+            "-g" | "--gpu" => a.gpu = true,
             "-d" | "--denoise" => a.denoise = Some(true),
             "--no-denoise" => a.denoise = Some(false),
             "-q" | "--quiet" => a.quiet = true,
@@ -142,21 +147,29 @@ fn run(a: Args) -> Result<(), String> {
             }
             let out = a.output.unwrap_or_else(|| a.input.with_extension("png"));
             let base = a.input.parent().unwrap_or(Path::new("."));
-            let r = Renderer::new(&scene, base)?;
             let t = Instant::now();
             let quiet = a.quiet;
-            let mut img = r.render(|done, total| {
+            let progress = |done: usize, total: usize| {
                 if !quiet && (done % 16 == 0 || done == total) {
                     eprint!("\rrendering {:3}%", done * 100 / total);
                 }
-            });
+            };
+            let (mut img, mut note) = if a.gpu {
+                let mut r = rays::gpu::GpuRenderer::new(&scene, base)?;
+                if !quiet {
+                    eprintln!("GPU: {}, {} triangles (meshed in {:.1}s)", r.device_name(), r.triangles, t.elapsed().as_secs_f64());
+                }
+                let img = r.render(progress)?;
+                (img, format!(", on {}", r.device_name()))
+            } else {
+                (Renderer::new(&scene, base)?.render(progress), String::new())
+            };
             if !quiet {
                 eprintln!();
             }
-            let mut note = String::new();
             if scene.settings.denoise {
                 match render::denoise::denoise(&mut img) {
-                    Ok(dev) => note = format!(", denoised on {dev}"),
+                    Ok(dev) => note += &format!(", denoised on {dev}"),
                     Err(e) => eprintln!("warning: {e}; saving the noisy image"),
                 }
             }
