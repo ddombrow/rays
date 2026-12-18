@@ -11,6 +11,13 @@ fn main() {
         );
         return;
     }
+    if cfg!(target_os = "linux") {
+        // DT_RPATH, not the newer DT_RUNPATH: RUNPATH covers only the
+        // binary's own dependencies, but OIDN's SYCL runtime (libur_loader)
+        // dlopens its Level Zero adapter, which then is not found and the
+        // GPU silently falls back to the CPU. RPATH is inherited.
+        println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+    }
     if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
     }

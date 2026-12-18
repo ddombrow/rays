@@ -4,6 +4,10 @@ fn main() {
     // rerunning this script when sources change, and Tailwind needs that.
     if let Ok(dir) = std::env::var("OIDN_DIR") {
         let lib = std::path::Path::new(&dir).join("lib");
+        if cfg!(target_os = "linux") && lib.exists() {
+            // RPATH, not RUNPATH, so the GPU (SYCL) backend can load: see ../build.rs
+            println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+        }
         if cfg!(any(target_os = "linux", target_os = "macos")) && lib.exists() {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
         }

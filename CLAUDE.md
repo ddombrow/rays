@@ -36,6 +36,13 @@ the result and iterate.
 - `scripts/fetch-oidn.sh` + `.cargo/config.toml` (`OIDN_DIR`) + `build.rs`
   (rpath) — OIDN comes from Intel's official release, checksum-pinned. The
   `oidn` crate's `bundled` feature is broken in 2.5.1 (missing hash files).
+  OIDN picks the GPU when it can (Intel Arc via SYCL needs `libze1`,
+  `libze-intel-gpu1`, `libigc2`, `libigdfcl2` and the `render` group). The
+  binaries must carry DT_RPATH (`--disable-new-dtags`), or the SYCL runtime
+  can't dlopen its Level Zero adapter and OIDN silently uses the CPU;
+  the render line names the device (`OIDN_DEFAULT_DEVICE=cpu` forces the
+  CPU). The crate's `clean_aux` is ignored
+  (wrong parameter name), so the beauty pass uses the C API directly.
 - `src/mesh.rs` — scene → triangle meshes via Manifold (`manifold3d`);
   per-triangle materials come from Manifold's original-ID tracking.
 - `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,

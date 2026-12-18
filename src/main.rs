@@ -153,10 +153,10 @@ fn run(a: Args) -> Result<(), String> {
             if !quiet {
                 eprintln!();
             }
-            let mut note = "";
+            let mut note = String::new();
             if scene.settings.denoise {
                 match render::denoise::denoise(&mut img) {
-                    Ok(()) => note = ", denoised",
+                    Ok(dev) => note = format!(", denoised on {dev}"),
                     Err(e) => eprintln!("warning: {e}; saving the noisy image"),
                 }
             }

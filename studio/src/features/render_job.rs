@@ -160,7 +160,7 @@ impl Renders {
         if scene.settings.denoise {
             self.update(id, |j| j.status.state = State::Denoising);
             match render::denoise::denoise(&mut img) {
-                Ok(()) => notes.push("denoised".into()),
+                Ok(dev) => notes.push(format!("denoised on {dev}")),
                 Err(e) => notes.push(format!("not denoised: {e}")),
             }
         }

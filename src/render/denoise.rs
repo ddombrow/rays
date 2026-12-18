@@ -31,8 +31,67 @@ fn err(what: &str) -> impl Fn(oidn::Error) -> String + '_ {
     move |e| format!("denoiser ({what}): {e:?}")
 }
 
-/// Denoise `img.pixels` in place.
-pub fn denoise(img: &mut Image) -> Result<(), String> {
+/// The main pass, through OIDN's C API: the `oidn` crate (2.5.1) sets its
+/// `clean_aux` option under the name "clean_aux", but OIDN's parameter is
+/// "cleanAux", so through the crate the guides would count as noisy.
+/// Images go through OIDN buffers, which GPU devices need.
+fn beauty(
+    device: &oidn::Device,
+    [color, albedo, normal]: [&[f32]; 3],
+    out: &mut [f32],
+    w: usize,
+    h: usize,
+) -> Result<(), String> {
+    use oidn::sys::*;
+    let buf = |v: &[f32], what| device.create_buffer(v).map_err(err(what));
+    let images = [
+        (c"color", buf(color, "color buffer")?),
+        (c"albedo", buf(albedo, "albedo buffer")?),
+        (c"normal", buf(normal, "normal buffer")?),
+        (c"output", buf(out, "output buffer")?),
+    ];
+    unsafe {
+        let filter = oidnNewFilter(device.raw(), c"RT".as_ptr());
+        if filter.is_null() {
+            device.get_error().map_err(err("filter"))?;
+            return Err("denoiser (filter): could not create".into());
+        }
+        for (name, b) in &images {
+            let f3 = OIDNFormat_OIDN_FORMAT_FLOAT3;
+            oidnSetFilterImage(filter, name.as_ptr(), b.raw(), f3, w, h, 0, 0, 0);
+        }
+        oidnSetFilterBool(filter, c"hdr".as_ptr(), true);
+        oidnSetFilterBool(filter, c"cleanAux".as_ptr(), true);
+        oidnCommitFilter(filter);
+        oidnExecuteFilter(filter);
+        oidnReleaseFilter(filter);
+    }
+    device.get_error().map_err(err("color"))?;
+    images[3].1.read_to_slice(out).map_err(err("output"))
+}
+
+/// Name of the physical device `device` runs on, e.g. "Intel(R) Arc(TM)
+/// A750 Graphics". OIDN reports only the device's type, so this is the
+/// first physical device of that type: the one OIDN picks by default.
+fn device_name(device: &oidn::Device) -> String {
+    use oidn::sys::*;
+    use std::ffi::CStr;
+    unsafe {
+        let ty = oidnGetDeviceInt(device.raw(), c"type".as_ptr());
+        for id in 0..oidnGetNumPhysicalDevices() {
+            if oidnGetPhysicalDeviceInt(id, c"type".as_ptr()) == ty {
+                let name = oidnGetPhysicalDeviceString(id, c"name".as_ptr());
+                if !name.is_null() {
+                    return CStr::from_ptr(name).to_string_lossy().trim().to_string();
+                }
+            }
+        }
+    }
+    "unknown device".into()
+}
+
+/// Denoise `img.pixels` in place. Returns the name of the device it ran on.
+pub fn denoise(img: &mut Image) -> Result<String, String> {
     let (w, h) = (img.width as usize, img.height as usize);
     let color = padded(&img.pixels, w, h);
     let mut albedo = padded(&img.albedo, w, h);
@@ -55,14 +114,7 @@ pub fn denoise(img: &mut Image) -> Result<(), String> {
         .map_err(err("normal"))?;
 
     // 2. the beauty pass, with clean guides
-    oidn::RayTracing::try_new(&device)
-        .map_err(err("filter"))?
-        .hdr(true)
-        .clean_aux(true)
-        .image_dimensions(pw, ph)
-        .albedo_normal(&albedo, &normal)
-        .filter(&color, &mut out)
-        .map_err(err("color"))?;
+    beauty(&device, [&color, &albedo, &normal], &mut out, pw, ph)?;
     if let Err(e) = device.get_error() {
         return Err(format!("denoiser: {e:?}"));
     }
@@ -72,7 +124,7 @@ pub fn denoise(img: &mut Image) -> Result<(), String> {
             img.pixels[y * w + x] = DVec3::new(out[i] as f64, out[i + 1] as f64, out[i + 2] as f64);
         }
     }
-    Ok(())
+    Ok(device_name(&device))
 }
 
 #[cfg(test)]
