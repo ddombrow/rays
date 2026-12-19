@@ -59,6 +59,16 @@ the result and iterate.
   patterns just outside), offsets that must grow with coordinate size.
   No adaptive sampling yet. `gpu::tests` compares against the CPU and
   skips itself without a GPU.
+- `src/usd.rs` — `rays export`: USD via the pure-Rust `openusd` crate,
+  written as raw Sdf specs (`Layer` keeps children lists in order). Geometry
+  from `mesh_scene`; meshes placed many times → `/Prototypes` + instanceable
+  references. Light intensities and material nodes are chosen to match what
+  Cycles' Hydra delegate does (`~/cycles/src/hydra/light.cpp`,
+  `material.cpp`): area-light intensity = surface radiance, point = W/sr,
+  sun `normalize`d; materials carry a `UsdPreviewSurface` and a native
+  `cycles:surface` graph. Light bodies are skipped (UsdLux lights draw
+  themselves). Function colors → `displayColor` primvars. Not rendered
+  through Hydra here yet: the tests check structure and composition.
 - `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,
   reload on save, `--screenshot` for headless-ish checks. Approximate on
   purpose: metals are flattened (no environment map), glass is just
@@ -91,6 +101,7 @@ just serve                # browser editor for the human, on 127.0.0.1:3000
 just tailnet              # same, shared on the tailnet via `tailscale serve`
 just preview scene.ray    # quick look (half size, 16 spp)
 just render scene.ray     # full quality → scene.png (add --gpu for the GPU)
+just export scene.ray     # USD → scene.usda (-o scene.usdc for binary)
 just test                 # unit tests
 ```
 
@@ -145,7 +156,10 @@ lighting and materials before calling a scene done.
 5. Renderer: ✅ GPU path tracing on meshes (wgpu ray queries, `--gpu`), ✅ denoising (OIDN).
    Next for the GPU: exact analytic primitives in the shader alongside
    hardware triangles, adaptive sampling.
-   Then a Cycles-grade BSDF, `.usda`/Blender export for reference renders.
+   ✅ USD export (`rays export`). Next: reference renders through
+   HdCycles (build OpenUSD + Cycles' Hydra delegate), function colors as
+   OSL instead of baked vertex colors.
+   Then a Cycles-grade BSDF.
 
 Later: height fields from greyscale images (`height_field`, and images
 readable inside runtime functions); volumetric media with runtime-function

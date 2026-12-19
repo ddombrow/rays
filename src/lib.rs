@@ -8,4 +8,5 @@ pub mod mesh;
 pub mod render;
 pub mod scene;
 pub mod spline;
+pub mod usd;
 pub mod view;

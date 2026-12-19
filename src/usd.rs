@@ -1,0 +1,621 @@
+//! USD export (`rays export scene.ray -o scene.usda`): the scene IR, meshed
+//! by `mesh::mesh_scene` (as for the GPU), written as a USD layer with the
+//! pure-Rust `openusd` crate. `.usda` is text, `.usdc`/`.usd` binary.
+//!
+//! What goes where:
+//! - each top-level object → an `Xform` under `/World` with one `Mesh` per
+//!   material; meshes placed many times → `/Prototypes` (a `class`, not
+//!   drawn) referenced by `instanceable` prims;
+//! - lights → UsdLux, with intensities chosen so Cycles' Hydra delegate
+//!   (`~/cycles/src/hydra/light.cpp`) gives the power the CPU tracer does
+//!   (area lights: `intensity` = surface radiance; point: W/sr, as a
+//!   `treatAsPoint` sphere; sun: `normalize`d, so `intensity` = irradiance).
+//!   Light bodies are left out: UsdLux lights draw themselves;
+//! - materials → a `UsdPreviewSurface` for every USD reader, plus a native
+//!   Cycles graph on the `cycles:surface` output (exact checkers, glass),
+//!   which HdCycles prefers. Checker and function colors also go on the
+//!   meshes as `displayColor` primvars (per face / per vertex);
+//! - a gradient sky is baked to a lat-long `.hdr` next to the output and
+//!   lit by a `DomeLight`; an HDRI sky points at its file.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use glam::{DMat4, DVec3};
+use openusd::gf;
+use openusd::sdf::{self, ChildrenKey, FieldKey, LayerOffset, ListOp, Reference, SpecType, Specifier, Variability};
+use openusd::vt::{self, Value};
+
+use crate::mesh::{mesh_scene, Detail, MeshPart};
+use crate::scene::{ColorSource, Light, Material, Node, Scene, Shape, Sky};
+
+/// Export `scene` to `out` (format by extension). `base` is where the scene
+/// file is, for HDRI paths. Returns notes on what could not be carried over.
+pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let data = build(scene, base, out, &mut notes)?;
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("");
+    match ext {
+        "usda" => openusd::usda::TextWriter::write_to_file(&data, out),
+        "usdc" | "usd" => openusd::usdc::CrateWriter::write_to_file(&data, out),
+        _ => return Err(format!("{}: use .usda (text), .usdc or .usd (binary)", out.display())),
+    }
+    .map_err(|e| format!("can't write {}: {e}", out.display()))?;
+    Ok(notes)
+}
+
+/// Segments around a full circle when meshing (the GPU uses the same).
+const DETAIL: Detail = Detail { segments: 128, plane_extent: 5000.0 };
+
+fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Result<sdf::Data, String> {
+    let mut l = Layer::new();
+    l.root_meta("upAxis", Value::Token("Y".into()));
+    l.root_meta("metersPerUnit", Value::Double(1.0));
+    l.root_meta(FieldKey::DefaultPrim.as_str(), Value::Token("World".into()));
+    l.root_meta(FieldKey::Documentation.as_str(), Value::String("Exported by rays".into()));
+
+    l.prim("/World", "Xform", Specifier::Def);
+    camera(&mut l, scene);
+    render_settings(&mut l, scene);
+
+    l.prim("/World/Looks", "Scope", Specifier::Def);
+    for (i, m) in scene.materials.iter().enumerate() {
+        material(&mut l, &format!("/World/Looks/mat_{i}"), m);
+    }
+
+    l.prim("/World/Lights", "Scope", Specifier::Def);
+    for (i, light) in scene.lights.iter().enumerate() {
+        self::light(&mut l, &format!("/World/Lights/light_{i}"), light);
+    }
+    sky(&mut l, scene, base, out, notes)?;
+
+    // ---- geometry
+    let parts = mesh_scene(scene, &DETAIL);
+    let mut names: HashMap<usize, String> = HashMap::new();
+    let mut part_count: HashMap<usize, usize> = HashMap::new();
+    let mut protos = 0;
+    let mut proto_color = false;
+    for part in &parts {
+        let obj = &scene.objects[part.object];
+        if matches!(obj, Node::Primitive { light: Some(_), .. }) {
+            continue; // the UsdLux light draws itself
+        }
+        let mat = &scene.materials[part.material];
+        if part.instances.is_empty() {
+            let xf = names.entry(part.object).or_insert_with(|| {
+                let p = format!("/World/{}", object_name(obj, part.object));
+                l.prim(&p, "Xform", Specifier::Def);
+                p
+            });
+            let n = part_count.entry(part.object).or_insert(0);
+            let path = format!("{xf}/part_{n}");
+            *n += 1;
+            mesh(&mut l, &path, part, Some(&mat.color));
+            bind(&mut l, &path, part.material);
+        } else {
+            if protos == 0 {
+                l.prim("/Prototypes", "Scope", Specifier::Class);
+            }
+            let proto = format!("/Prototypes/proto_{protos}");
+            protos += 1;
+            l.prim(&proto, "Xform", Specifier::Def);
+            let geo = format!("{proto}/geo");
+            mesh(&mut l, &geo, part, None);
+            bind(&mut l, &geo, part.material);
+            let group = format!("/World/instances_{}", protos - 1);
+            l.prim(&group, "Scope", Specifier::Def);
+            for (k, t) in part.instances.iter().enumerate() {
+                let p = format!("{group}/i{k}");
+                l.prim(&p, "Xform", Specifier::Def);
+                l.meta(&p, FieldKey::Instanceable.as_str(), Value::Bool(true));
+                let r = Reference {
+                    asset_path: String::new(),
+                    prim_path: sdf::path(&proto).unwrap(),
+                    layer_offset: LayerOffset::IDENTITY,
+                    custom_data: vt::Dictionary::new(),
+                };
+                l.meta(&p, FieldKey::References.as_str(), Value::ReferenceListOp(ListOp::prepended(vec![r])));
+                transform(&mut l, &p, *t);
+                if !matches!(mat.color, ColorSource::Solid { .. }) {
+                    // one color per placement, taken at its origin
+                    let c = mat.color.at(t.transform_point3(DVec3::ZERO));
+                    let a = l.attr(&p, "primvars:displayColor", "color3f[]", Value::Vec3fVec(vec![v3f(c)]));
+                    l.meta(&a, "interpolation", Value::Token("constant".into()));
+                    proto_color = true;
+                }
+            }
+        }
+    }
+    if proto_color {
+        notes.push("patterned colors on instanced meshes are one color per placement".into());
+    }
+    if scene.materials.iter().any(|m| matches!(m.color, ColorSource::Function { .. })) {
+        notes.push("color functions are baked to vertex colors".into());
+    }
+    Ok(l.finish())
+}
+
+/// A readable prim name for a top-level object.
+fn object_name(obj: &Node, i: usize) -> String {
+    let kind = match obj {
+        Node::Primitive { shape, .. } => match shape {
+            Shape::Sphere => "sphere",
+            Shape::Cube => "cube",
+            Shape::Cylinder => "cylinder",
+            Shape::Cone { .. } => "cone",
+            Shape::Plane => "plane",
+            Shape::Torus { .. } => "torus",
+        },
+        Node::Csg { .. } => "csg",
+        Node::Blob { .. } => "blob",
+        Node::Isosurface { .. } => "isosurface",
+        Node::Mesh { .. } => "mesh",
+    };
+    format!("{kind}_{i}")
+}
+
+fn v3f(c: DVec3) -> gf::Vec3f {
+    gf::vec3f(c.x as f32, c.y as f32, c.z as f32)
+}
+
+fn mat4(m: DMat4) -> gf::Mat4d {
+    // USD multiplies row vectors: its rows are glam's columns.
+    gf::Mat4d::from(m.to_cols_array_2d())
+}
+
+fn transform(l: &mut Layer, prim: &str, m: DMat4) {
+    l.attr(prim, "xformOp:transform", "matrix4d", Value::Matrix4d(mat4(m)));
+    let a = l.attr(prim, "xformOpOrder", "token[]", Value::TokenVec(vec!["xformOp:transform".into()]));
+    l.uniform(&a);
+}
+
+/// A frame whose -Z is `forward` (cameras and lights look down -Z).
+fn frame(position: DVec3, forward: DVec3, up_hint: DVec3) -> DMat4 {
+    let z = -forward.normalize();
+    let up = if up_hint.cross(z).length_squared() < 1e-12 { DVec3::X } else { up_hint };
+    let x = up.cross(z).normalize();
+    let y = z.cross(x);
+    DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), position.extend(1.0))
+}
+
+fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>) {
+    l.prim(path, "Mesh", Specifier::Def);
+    let points: Vec<gf::Vec3f> = part.positions.iter().map(|p| gf::vec3f(p[0], p[1], p[2])).collect();
+    let (mut lo, mut hi) = (gf::vec3f(f32::MAX, f32::MAX, f32::MAX), gf::vec3f(f32::MIN, f32::MIN, f32::MIN));
+    for p in &part.positions {
+        lo = gf::vec3f(lo.x.min(p[0]), lo.y.min(p[1]), lo.z.min(p[2]));
+        hi = gf::vec3f(hi.x.max(p[0]), hi.y.max(p[1]), hi.z.max(p[2]));
+    }
+    let ntri = part.indices.len() / 3;
+    let a = l.attr(path, "subdivisionScheme", "token", Value::Token("none".into()));
+    l.uniform(&a);
+    let a = l.attr(path, "doubleSided", "bool", Value::Bool(true));
+    l.uniform(&a);
+    l.attr(path, "extent", "float3[]", Value::Vec3fVec(vec![lo, hi]));
+    l.attr(path, "faceVertexCounts", "int[]", Value::IntVec(vec![3; ntri]));
+    l.attr(path, "faceVertexIndices", "int[]", Value::IntVec(part.indices.iter().map(|&i| i as i32).collect()));
+    l.attr(path, "points", "point3f[]", Value::Vec3fVec(points));
+    if part.normals.len() == part.positions.len() && part.normals.iter().any(|n| n != &[0.0; 3]) {
+        let n: Vec<gf::Vec3f> = part.normals.iter().map(|n| gf::vec3f(n[0], n[1], n[2])).collect();
+        let a = l.attr(path, "normals", "normal3f[]", Value::Vec3fVec(n));
+        l.meta(&a, "interpolation", Value::Token("vertex".into()));
+    }
+    let at = |i: usize| DVec3::from_array(part.positions[i].map(|x| x as f64));
+    match color {
+        Some(c @ ColorSource::Checker { .. }) => {
+            // per face, from its centroid: cells stay sharp
+            let cols = part.indices.chunks(3).map(|t| v3f(c.at((at(t[0] as usize) + at(t[1] as usize) + at(t[2] as usize)) / 3.0))).collect();
+            let a = l.attr(path, "primvars:displayColor", "color3f[]", Value::Vec3fVec(cols));
+            l.meta(&a, "interpolation", Value::Token("uniform".into()));
+        }
+        Some(c @ ColorSource::Function { .. }) => {
+            let cols = (0..part.positions.len()).map(|i| v3f(c.at(at(i)))).collect();
+            let a = l.attr(path, "primvars:displayColor", "color3f[]", Value::Vec3fVec(cols));
+            l.meta(&a, "interpolation", Value::Token("vertex".into()));
+        }
+        _ => {}
+    }
+}
+
+fn bind(l: &mut Layer, path: &str, material: usize) {
+    l.meta(path, FieldKey::ApiSchemas.as_str(), Value::TokenListOp(ListOp::prepended(vec!["MaterialBindingAPI".into()])));
+    l.rel(path, "material:binding", &format!("/World/Looks/mat_{material}"));
+}
+
+fn material(l: &mut Layer, path: &str, m: &Material) {
+    l.prim(path, "Material", Specifier::Def);
+    let patterned = !matches!(m.color, ColorSource::Solid { .. });
+
+    // UsdPreviewSurface: what every USD reader understands
+    let ps = format!("{path}/PreviewSurface");
+    shader(l, &ps, "UsdPreviewSurface");
+    if patterned {
+        let rd = format!("{path}/DisplayColor");
+        shader(l, &rd, "UsdPrimvarReader_float3");
+        l.attr(&rd, "inputs:varname", "token", Value::Token("displayColor".into()));
+        l.attr(&rd, "outputs:result", "float3", Value::None);
+        l.connect(&ps, "inputs:diffuseColor", "color3f", &format!("{rd}.outputs:result"));
+    } else {
+        l.attr(&ps, "inputs:diffuseColor", "color3f", Value::Vec3f(v3f(m.color.at(DVec3::ZERO))));
+    }
+    l.attr(&ps, "inputs:metallic", "float", Value::Float(m.metallic as f32));
+    l.attr(&ps, "inputs:roughness", "float", Value::Float(m.roughness as f32));
+    l.attr(&ps, "inputs:ior", "float", Value::Float(m.ior as f32));
+    if m.transmission > 0.0 {
+        // the nearest it has to glass: see-through in previews
+        l.attr(&ps, "inputs:opacity", "float", Value::Float((1.0 - m.transmission).max(0.1) as f32));
+    }
+    if m.emission != DVec3::ZERO {
+        l.attr(&ps, "inputs:emissiveColor", "color3f", Value::Vec3f(v3f(m.emission)));
+    }
+    l.attr(&ps, "outputs:surface", "token", Value::None);
+    l.connect(path, "outputs:surface", "token", &format!("{ps}.outputs:surface"));
+
+    // Cycles' own nodes, for HdCycles (the `cycles` render context)
+    let bsdf = format!("{path}/CyclesBsdf");
+    shader(l, &bsdf, "cycles_principled_bsdf");
+    match &m.color {
+        ColorSource::Solid { color } => {
+            l.attr(&bsdf, "inputs:base_color", "color3f", Value::Vec3f(v3f(*color)));
+        }
+        ColorSource::Checker { a, b, size } => {
+            let geo = format!("{path}/CyclesGeometry");
+            shader(l, &geo, "cycles_geometry");
+            l.attr(&geo, "outputs:position", "point3f", Value::None);
+            let ck = format!("{path}/CyclesChecker");
+            shader(l, &ck, "cycles_checker_texture");
+            l.connect(&ck, "inputs:vector", "point3f", &format!("{geo}.outputs:position"));
+            // Cycles' color1 is where floor(x)+floor(y)+floor(z) is odd
+            l.attr(&ck, "inputs:color1", "color3f", Value::Vec3f(v3f(*b)));
+            l.attr(&ck, "inputs:color2", "color3f", Value::Vec3f(v3f(*a)));
+            l.attr(&ck, "inputs:scale", "float", Value::Float((1.0 / size) as f32));
+            l.attr(&ck, "outputs:color", "color3f", Value::None);
+            l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{ck}.outputs:color"));
+        }
+        ColorSource::Function { .. } => {
+            let at = format!("{path}/CyclesDisplayColor");
+            shader(l, &at, "cycles_attribute");
+            l.attr(&at, "inputs:attribute", "string", Value::String("displayColor".into()));
+            l.attr(&at, "outputs:color", "color3f", Value::None);
+            l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{at}.outputs:color"));
+        }
+    }
+    l.attr(&bsdf, "inputs:metallic", "float", Value::Float(m.metallic as f32));
+    l.attr(&bsdf, "inputs:roughness", "float", Value::Float(m.roughness as f32));
+    l.attr(&bsdf, "inputs:ior", "float", Value::Float(m.ior as f32));
+    l.attr(&bsdf, "inputs:transmission_weight", "float", Value::Float(m.transmission as f32));
+    if m.emission != DVec3::ZERO {
+        l.attr(&bsdf, "inputs:emission_color", "color3f", Value::Vec3f(v3f(m.emission)));
+        l.attr(&bsdf, "inputs:emission_strength", "float", Value::Float(1.0));
+    }
+    l.attr(&bsdf, "outputs:bsdf", "token", Value::None);
+    l.connect(path, "outputs:cycles:surface", "token", &format!("{bsdf}.outputs:bsdf"));
+}
+
+fn shader(l: &mut Layer, path: &str, id: &str) {
+    l.prim(path, "Shader", Specifier::Def);
+    let a = l.attr(path, "info:id", "token", Value::Token(id.into()));
+    l.uniform(&a);
+}
+
+fn camera(l: &mut Layer, scene: &Scene) {
+    let c = &scene.camera;
+    let s = &scene.settings;
+    let p = "/World/Camera";
+    l.prim(p, "Camera", Specifier::Def);
+    transform(l, p, frame(c.position, c.look_at - c.position, c.up));
+    // Only the ratios matter; lens units are tenths of a scene unit.
+    let vertical = 24.0;
+    let focal = vertical * 0.5 / (c.fov.to_radians() * 0.5).tan();
+    l.attr(p, "focalLength", "float", Value::Float(focal as f32));
+    l.attr(p, "verticalAperture", "float", Value::Float(vertical as f32));
+    l.attr(p, "horizontalAperture", "float", Value::Float((vertical * s.width as f64 / s.height as f64) as f32));
+    l.attr(p, "clippingRange", "float2", Value::Vec2f(gf::vec2f(0.001, 1e6)));
+    if c.aperture > 0.0 {
+        // HdCycles: lens radius = focalLength · 0.1 / (2 · fStop)
+        l.attr(p, "fStop", "float", Value::Float((focal * 0.1 / (2.0 * c.aperture)) as f32));
+        l.attr(p, "focusDistance", "float", Value::Float(c.focus_distance as f32));
+    }
+    if s.exposure != 0.0 {
+        l.attr(p, "exposure", "float", Value::Float(s.exposure as f32));
+    }
+}
+
+fn render_settings(l: &mut Layer, scene: &Scene) {
+    let s = &scene.settings;
+    l.prim("/Render", "Scope", Specifier::Def);
+    let p = "/Render/Settings";
+    l.prim(p, "RenderSettings", Specifier::Def);
+    let a = l.attr(p, "resolution", "int2", Value::Vec2i(gf::Vec2i { x: s.width as i32, y: s.height as i32 }));
+    l.uniform(&a);
+    l.rel(p, "camera", "/World/Camera");
+}
+
+fn light(l: &mut Layer, p: &str, light: &Light) {
+    use std::f64::consts::PI;
+    let (ty, color) = match light {
+        Light::Point { color, .. } => ("SphereLight", color),
+        Light::Sun { color, .. } => ("DistantLight", color),
+        Light::Sphere { color, .. } => ("SphereLight", color),
+        Light::Rect { color, .. } => ("RectLight", color),
+        Light::Disk { color, .. } => ("DiskLight", color),
+    };
+    l.prim(p, ty, Specifier::Def);
+    l.attr(p, "inputs:color", "color3f", Value::Vec3f(v3f(*color)));
+    let f = |x: f64| Value::Float(x as f32);
+    // Area lights: intensity = radiance without the color (Light::radiance).
+    let radiance = |power: f64, area: f64| power / (PI * area);
+    match *light {
+        Light::Point { position, power, .. } => {
+            transform(l, p, DMat4::from_translation(position));
+            l.attr(p, "inputs:radius", "float", f(0.0));
+            l.attr(p, "treatAsPoint", "bool", Value::Bool(true));
+            // radiant intensity, W/sr
+            l.attr(p, "inputs:intensity", "float", f(power / (4.0 * PI)));
+        }
+        Light::Sun { direction, strength, angle, .. } => {
+            // light travels along -direction, i.e. down the frame's -Z
+            transform(l, p, frame(DVec3::ZERO, -direction, DVec3::Y));
+            l.attr(p, "inputs:angle", "float", f(angle));
+            l.attr(p, "inputs:normalize", "bool", Value::Bool(true));
+            l.attr(p, "inputs:intensity", "float", f(strength));
+        }
+        Light::Sphere { center, radius, power, .. } => {
+            transform(l, p, DMat4::from_translation(center));
+            l.attr(p, "inputs:radius", "float", f(radius));
+            l.attr(p, "inputs:intensity", "float", f(radiance(power, 4.0 * PI * radius * radius)));
+        }
+        Light::Rect { center, u, v, power, .. } => {
+            // RectLight: width along X, height along Y, emits down -Z = u × v
+            let (x, y) = (u.normalize(), -v.normalize());
+            let z = x.cross(y);
+            let m = DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), center.extend(1.0));
+            transform(l, p, m);
+            l.attr(p, "inputs:width", "float", f(2.0 * u.length()));
+            l.attr(p, "inputs:height", "float", f(2.0 * v.length()));
+            l.attr(p, "inputs:intensity", "float", f(radiance(power, 4.0 * u.cross(v).length())));
+        }
+        Light::Disk { center, normal, radius, power, .. } => {
+            transform(l, p, frame(center, normal, DVec3::Y));
+            l.attr(p, "inputs:radius", "float", f(radius));
+            l.attr(p, "inputs:intensity", "float", f(radiance(power, PI * radius * radius)));
+        }
+    }
+}
+
+fn sky(l: &mut Layer, scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Result<(), String> {
+    let p = "/World/Lights/sky";
+    match &scene.sky {
+        Sky::Color { color } => {
+            l.prim(p, "DomeLight", Specifier::Def);
+            l.attr(p, "inputs:color", "color3f", Value::Vec3f(v3f(*color)));
+        }
+        Sky::Gradient { .. } => {
+            // bake it: it only depends on height, so orientation is moot
+            let env = crate::render::sky::Env::new(&scene.sky, base)?;
+            let (w, h) = (256u32, 128u32);
+            let mut img = image::Rgb32FImage::new(w, h);
+            for y in 0..h {
+                let theta = (y as f64 + 0.5) / h as f64 * std::f64::consts::PI;
+                let c = env.eval(DVec3::new(theta.sin(), theta.cos(), 0.0));
+                for x in 0..w {
+                    img.put_pixel(x, y, image::Rgb([c.x as f32, c.y as f32, c.z as f32]));
+                }
+            }
+            let file = sibling(out, "sky.hdr");
+            img.save(&file).map_err(|e| format!("can't write {}: {e}", file.display()))?;
+            notes.push(format!("the gradient sky is baked to {}, which the layer refers to", file.display()));
+            l.prim(p, "DomeLight", Specifier::Def);
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            l.attr(p, "inputs:texture:file", "asset", Value::AssetPath(sdf::AssetPath::new(format!("./{name}"))));
+            l.attr(p, "inputs:texture:format", "token", Value::Token("latlong".into()));
+        }
+        Sky::Hdri { path, strength, rotation } => {
+            let file = asset_path(&base.join(path), out);
+            l.prim(p, "DomeLight", Specifier::Def);
+            l.attr(p, "inputs:texture:file", "asset", Value::AssetPath(sdf::AssetPath::new(file)));
+            l.attr(p, "inputs:texture:format", "token", Value::Token("latlong".into()));
+            l.attr(p, "inputs:intensity", "float", Value::Float(*strength as f32));
+            if *rotation != 0.0 {
+                transform(l, p, DMat4::from_rotation_y(rotation.to_radians()));
+            }
+            notes.push("HDRI orientation follows the USD lat-long convention and may differ from rays' by a rotation".into());
+        }
+    }
+    Ok(())
+}
+
+/// `file` as an asset path from the layer `out`: relative when it is in the
+/// layer's directory or below, else absolute.
+fn asset_path(file: &Path, out: &Path) -> String {
+    let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let file = abs(file);
+    let dir = abs(out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+    match file.strip_prefix(&dir) {
+        Ok(rel) => format!("./{}", rel.to_string_lossy()),
+        Err(_) => file.to_string_lossy().into_owned(),
+    }
+}
+
+/// `scene.usda` + "sky.hdr" → `scene.sky.hdr`, in the same directory.
+fn sibling(out: &Path, suffix: &str) -> PathBuf {
+    let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "scene".into());
+    out.with_file_name(format!("{stem}.{suffix}"))
+}
+
+/// Builds the layer's specs, keeping the children lists in creation order.
+struct Layer {
+    data: sdf::Data,
+    prim_children: HashMap<String, Vec<String>>,
+    props: HashMap<String, Vec<String>>,
+    order: Vec<String>,
+}
+
+impl Layer {
+    fn new() -> Layer {
+        let mut data = sdf::Data::new();
+        data.create_spec(sdf::Path::abs_root(), SpecType::PseudoRoot);
+        Layer { data, prim_children: HashMap::new(), props: HashMap::new(), order: Vec::new() }
+    }
+
+    fn spec(&mut self, path: &str) -> &mut sdf::SpecData {
+        self.data.spec_mut(&sdf::path(path).unwrap()).unwrap_or_else(|| panic!("no spec at {path}"))
+    }
+
+    fn root_meta(&mut self, key: &str, v: Value) {
+        self.data.spec_mut(&sdf::Path::abs_root()).unwrap().add(key, v);
+    }
+
+    fn prim(&mut self, path: &str, ty: &str, specifier: Specifier) {
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        let parent = if parent.is_empty() { "/" } else { parent };
+        self.prim_children.entry(parent.to_string()).or_default().push(name.to_string());
+        self.order.push(path.to_string());
+        let spec = self.data.create_spec(sdf::path(path).unwrap(), SpecType::Prim);
+        spec.add(FieldKey::Specifier, Value::Specifier(specifier));
+        spec.add(FieldKey::TypeName, Value::Token(ty.into()));
+    }
+
+    fn meta(&mut self, path: &str, key: &str, v: Value) {
+        self.spec(path).add(key, v);
+    }
+
+    /// An attribute; `Value::None` declares it without a value. Returns its path.
+    fn attr(&mut self, prim: &str, name: &str, ty: &str, v: Value) -> String {
+        self.props.entry(prim.to_string()).or_default().push(name.to_string());
+        let path = format!("{prim}.{name}");
+        let spec = self.data.create_spec(sdf::path(&path).unwrap(), SpecType::Attribute);
+        spec.add(FieldKey::TypeName, Value::Token(ty.into()));
+        if !matches!(v, Value::None) {
+            spec.add(FieldKey::Default, v);
+        }
+        path
+    }
+
+    fn uniform(&mut self, attr: &str) {
+        self.spec(attr).add(FieldKey::Variability, Value::Variability(Variability::Uniform));
+    }
+
+    fn connect(&mut self, prim: &str, name: &str, ty: &str, source: &str) {
+        let a = self.attr(prim, name, ty, Value::None);
+        let op = ListOp::explicit(vec![sdf::path(source).unwrap()]);
+        self.spec(&a).add(FieldKey::ConnectionPaths, Value::PathListOp(op));
+    }
+
+    fn rel(&mut self, prim: &str, name: &str, target: &str) {
+        self.props.entry(prim.to_string()).or_default().push(name.to_string());
+        let path = format!("{prim}.{name}");
+        let spec = self.data.create_spec(sdf::path(&path).unwrap(), SpecType::Relationship);
+        spec.add(FieldKey::TargetPaths, Value::PathListOp(ListOp::explicit(vec![sdf::path(target).unwrap()])));
+        spec.add(FieldKey::Variability, Value::Variability(Variability::Uniform));
+    }
+
+    fn finish(mut self) -> sdf::Data {
+        for (parent, kids) in std::mem::take(&mut self.prim_children) {
+            let toks = kids.into_iter().map(Into::into).collect();
+            self.spec(&parent).add(ChildrenKey::PrimChildren, Value::TokenVec(toks));
+        }
+        for (prim, props) in std::mem::take(&mut self.props) {
+            let toks = props.into_iter().map(Into::into).collect();
+            self.spec(&prim).add(ChildrenKey::PropertyChildren, Value::TokenVec(toks));
+        }
+        self.data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export_to(src: &str, ext: &str) -> PathBuf {
+        let scene = crate::lang::compile(src).unwrap();
+        let dir = std::env::temp_dir().join(format!("rays-usd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join(format!("t{}.{ext}", src.len()));
+        export(&scene, Path::new("."), &out).unwrap();
+        out
+    }
+
+    fn export_text(src: &str) -> String {
+        std::fs::read_to_string(export_to(src, "usda")).unwrap()
+    }
+
+    #[test]
+    fn binary_layer_composes_with_instances_and_bindings() {
+        let out = export_to(
+            r#"
+            let blade = mesh { vertices [<0,0,0>, <0.1,0,0>, <0,1,0>]  triangles [<0,1,2>] }
+            for i in 0..3 { blade { translate <i, 0, 0>  material { color #3a6 } } }
+            sphere { radius 0.5 }
+            "#,
+            "usdc",
+        );
+        let stage = openusd::usd::Stage::open(out.to_str().unwrap()).unwrap();
+        assert!(stage.composition_errors().is_empty(), "{:?}", stage.composition_errors());
+        let inst = stage.prim("/World/instances_0/i2").unwrap();
+        assert_eq!(inst.is_instance().unwrap(), true);
+        assert!(inst.prototype().unwrap().is_some());
+        let sphere = stage.prim("/World/sphere_3/part_0").unwrap(); // objects 0–2 are the blades
+        assert_eq!(sphere.type_name().unwrap().unwrap().as_str(), "Mesh");
+        let targets = sphere.relationship("material:binding").targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(stage.prim(targets[0].clone()).unwrap().is_defined().unwrap());
+    }
+
+    #[test]
+    fn writes_a_readable_stage() {
+        let text = export_text(
+            r#"
+            camera { position <0, 1, 5>  look_at <0, 0.5, 0> }
+            sphere_light { center <2, 2, 1>  radius 0.2  power 200 }
+            sun { elevation 40  azimuth 30  strength 3 }
+            plane { material { color checker(#fff, #000, 1) } }
+            sphere { center <0, 0.5, 0>  radius 0.5  material glass }
+            "#,
+        );
+        for want in [
+            "upAxis = \"Y\"",
+            "def Camera \"Camera\"",
+            "def SphereLight \"light_0\"",
+            "def DistantLight \"light_1\"",
+            "def Mesh \"part_0\"",
+            "uniform token subdivisionScheme = \"none\"",
+            "rel material:binding = </World/Looks/mat_",
+            "token outputs:cycles:surface.connect",
+            "cycles_checker_texture",
+            "inputs:transmission_weight = 1",
+        ] {
+            assert!(text.contains(want), "missing `{want}` in:\n{text}");
+        }
+        // the sphere light's glowing body is the UsdLux light itself
+        assert_eq!(text.matches("def Mesh").count(), 2, "{text}");
+        // and the stage reads back
+        let data = openusd::usda::parser::Parser::new(&text).parse().unwrap();
+        assert!(data.len() > 10);
+    }
+
+    #[test]
+    fn instances_reference_one_prototype() {
+        let text = export_text(
+            r#"
+            let blade = mesh { vertices [<0,0,0>, <0.1,0,0>, <0,1,0>]  triangles [<0,1,2>] }
+            for i in 0..5 { blade { translate <i, 0, 0> } }
+            "#,
+        );
+        assert_eq!(text.matches("def Mesh").count(), 1, "{text}");
+        assert_eq!(text.matches("instanceable = true").count(), 5, "{text}");
+        assert!(text.contains("prepend references = </Prototypes/proto_0>"), "{text}");
+    }
+
+    #[test]
+    fn area_light_intensity_is_its_radiance() {
+        let scene = crate::lang::compile("rect_light { center <0, 2, 0>  width 2  height 1  power 100 }").unwrap();
+        let mut l = Layer::new();
+        light(&mut l, "/L", &scene.lights[0]);
+        let data = l.finish();
+        let spec = data.spec(&sdf::path("/L.inputs:intensity").unwrap()).unwrap();
+        let Some(Value::Float(i)) = spec.get(FieldKey::Default.as_str()) else { panic!("no intensity") };
+        let want = 100.0 / (std::f64::consts::PI * 2.0); // power / (π · area)
+        assert!((*i as f64 - want).abs() < 1e-4, "{i} vs {want}");
+    }
+}

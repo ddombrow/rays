@@ -84,6 +84,10 @@ check scene: setup
 compile scene: setup
     @f="$(just _resolve '{{scene}}')"; {{rays}} compile "$f"
 
+# export to USD for Blender, usdview, Hydra (`-o x.usdc` for binary; default scene.usda)
+export scene *args: setup
+    @f="$(just _resolve '{{scene}}')"; {{rays}} export "$f" {{args}}
+
 # check every example
 check-all: setup
     @for f in examples/*.ray; do printf '%s: ' "$f"; {{rays}} check "$f"; done

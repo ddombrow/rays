@@ -75,6 +75,11 @@ difference {
   tracing (Vulkan ray queries, via wgpu), many times faster. It traces the
   scene as triangle meshes, so curved shapes are approximated; the CPU
   renderer stays the exact reference.
+- **USD export:** `rays export scene.ray` writes the scene as USD
+  (`.usda`, or binary `.usdc`) for Blender, usdview and Hydra renderers:
+  meshed as for the GPU, with instancing, UsdLux lights and materials
+  (a `UsdPreviewSurface`, plus native Cycles nodes that Cycles' Hydra
+  delegate uses, so glass and checkers come through exactly).
 - **Studio:** a browser editor in the style of the old POV-Ray editor, with
   live error checking and a render window that fills in as it renders,
   built with [Topcoat](https://github.com/tokio-rs/topcoat). See
@@ -111,6 +116,7 @@ just render showcase        # examples/showcase.ray -> examples/showcase.png
 just preview blob           # quick half-size look
 just render prairie --gpu   # on the GPU (hardware ray tracing)
 just check my.ray           # validate without rendering
+just export prairie         # examples/prairie.usda, for Blender or usdview
 just view my.ray            # live 3D preview window
 just serve                  # browser editor on http://127.0.0.1:3000
 just test
@@ -125,8 +131,9 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS
-5. GPU rendering (✅, on meshes; next, exact primitives on the GPU too), a
-   Cycles-grade BSDF, and `.usda`/Blender export
+5. GPU rendering (✅, on meshes; next, exact primitives on the GPU too), USD
+   export (✅; next, reference renders through Cycles' Hydra delegate), and
+   a Cycles-grade BSDF
 
 ## License
 

@@ -21,3 +21,4 @@ wgpu = { version = "28", default-features = false, features = ["std", "parking_l
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 three-d = { version = "0.19.0", features = ["window"] }
+openusd = "0.9"
