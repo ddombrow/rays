@@ -990,6 +990,10 @@ pub fn lower(root: &Block) -> Result<Scene, Error> {
                 return Err(Error::new(item.span, "a material on its own does nothing")
                     .hint("put it inside an object: `sphere { radius 1 material { color #f00 } }`, or name it: `let red = material { ... }`"))
             }
+            "params" => {
+                return Err(Error::new(item.span, "a `params` block holds values to read, it isn't drawn")
+                    .hint("name it and read it with a dot: `let oak = params { height 12 }`, then `oak.height`"))
+            }
             other => return Err(Error::new(item.span, format!("`{other}` can't be used at the top level"))),
         }
     }

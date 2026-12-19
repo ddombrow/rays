@@ -219,9 +219,23 @@ fn infinite_recursion_is_caught() {
 }
 
 #[test]
+fn params_blocks_carry_values() {
+    let s = ok(r#"
+        let oak = params { height 2  lean <1, 0, 0>  leafy true }
+        let elm = oak { height 3 }
+        fn tree(p) = sphere { radius p.height  center p.lean * select(p.leafy, 1, 0) }
+        tree(oak)
+        tree(elm)
+    "#);
+    assert_eq!(s.objects.len(), 2);
+    fails("let p = params { a 1 }\nsphere { radius p.b }", 2, 17, &["has no `b`", "it has: a"]);
+}
+
+#[test]
 fn misplaced_blocks() {
     fails("radius 1", 1, 1, &["unexpected property `radius` at the top level"]);
     fails("material { }", 1, 1, &["a material on its own does nothing"]);
+    fails("params { a 1 }", 1, 1, &["holds values to read", "let oak = params"]);
     fails("camera { }\ncamera { }", 2, 1, &["only have one camera"]);
     fails("union { }", 1, 1, &["has no shapes inside it"]);
 }

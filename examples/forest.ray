@@ -1,0 +1,296 @@
+// A forest of different trees, grown by recursion.
+//
+// After Gilles Tran's MakeTree macro for POV-Ray (http://www.oyonale.com,
+// CC-BY 2.0): `examples/tree.ray` grows one tree from its first example;
+// here the growing code takes a species — a `params` block — and the
+// species are the parameter sets of his seven examples (extree1–7).
+// A few trees of each are grown, then placed many times: copies share
+// their meshes.
+//
+// Lengths are in MakeTree's units (a trunk of 25 ≈ 2.5 m); trees are
+// scaled to meters when placed.
+
+settings { width 1600 height 900 samples 128 }
+
+camera { position <0, 1.6, 7>  look_at <0, 5.2, 40>  fov 62 }
+sun { elevation 50  azimuth 160  strength 5.5  color #ffe6c4  angle 2 }
+sky { zenith #4f7fc4  horizon #e8eef2  ground #5a5040 }
+
+// ---------------------------------------------------------------- species
+// MakeTree's parameters, with his comments:
+let extree1 = params {
+  level0 7  nseg0 12  nb 3  dotop true     // recursion levels, trunk segments, branches per branch, upright top branch
+  lb0 25  rb0 1.4  ab0 35                  // trunk length, radius, angle to the first branch
+  qlb 0.67  qrb 0.59  qab 0.88             // each level's length, radius, angle: × these
+  stdax 10  stday 10                       // random spread of those angles (degrees)
+  branchproba 1  jb 0.7                    // chance of a side branch; they grow past this fraction
+  fgnarl 0.25  stdlseg 0.5                 // gnarledness, randomness of segment lengths
+  twigproba 0.59                           // chance of a twig on each trunk segment
+  vpush <0, -1, 0>  fpush 0.2              // gravity (or wind) and its strength
+  aboveground 0  belowsky 140              // branches stay between these heights
+  rootproba 1  nroot 5  vroot <1, 0, 0>  yroot <0, 0.5, 0>
+  leafproba 0.8  leaflevel 4               // chance of a leaf per segment, on branches this thin
+  alz0 100  alx0 -10  stdalx 40  stdlsize 0.1   // leaf angles, size spread
+  // the leaf (MakeLeaf)
+  lsize 0.3  lseg 10  ll 5  wl 1.2  fl 0.5 // size, segments, length, width, fold
+  lpow 1  al 100  apow 1  ndents 0         // shape (3 = heart), bend, how late it bends, dents (8 = oak)
+  nlobes 3  alobes 110  qlobes 0.7         // leaflets, the angle they span, outer ones' size
+  ls 3  ws 0.12  as 10                     // stalk length, width, bend
+}
+let extree2 = extree1 {
+  level0 4  nseg0 10  nb 7  dotop false  lb0 35  rb0 2  ab0 95  qlb 0.6  qrb 0.4  qab 0.7
+  jb 0.5  fgnarl 0.4  stdlseg 0  twigproba 0.5  vpush <0, 0.2, 0>  fpush 1  aboveground 4
+  vroot <1, -0.1, 0>  leafproba 1  alz0 40  alx0 -20  stdlsize 0.5
+  lsize 0.4  wl 1  lpow 2  nlobes 7  alobes 280  qlobes 0.6  ws 0.1
+}
+let extree3 = extree1 {
+  level0 5  nseg0 7  nb 5  lb0 20  rb0 1  ab0 25  qlb 0.7  qrb 0.6  qab 1
+  branchproba 0.9  jb 0.4  fgnarl 0.3  twigproba 0  vpush <0, -0.2, 0>  fpush 0.7
+  aboveground 4  belowsky 1000  rootproba 0  leafproba 1  stdalx 20
+  lsize 0.6  wl 1  nlobes 1  alobes 0  qlobes 1  ws 0.1
+}
+let extree4 = extree1 {
+  level0 4  nb 4  dotop false  lb0 3  rb0 1  ab0 95  qlb 1.6  qrb 0.6  qab 0.6
+  branchproba 0.8  jb 0.1  fgnarl 0.4  stdlseg 0.1  twigproba 0  vpush <0, 1, 0>  fpush 1
+  aboveground 0.5  belowsky 1000  vroot <1, -0.1, 0>  leafproba 1  alz0 180  alx0 90  stdalx 60  stdlsize 1
+  lsize 0.4  ll 3  wl 0.6  fl 0.1  lpow 0.3  nlobes 5  alobes 288  qlobes 1  ls 0
+}
+let extree5 = extree1 {
+  level0 4  nb 5  dotop false  rb0 2  ab0 25  qlb 0.9  qrb 0.4  qab 1
+  jb 0  fgnarl 0.3  stdlseg 0.1  twigproba 0  vpush <1, -0.8, 0>  fpush 1
+  aboveground -2  belowsky 1000  rootproba 0  alz0 40  alx0 -20  stdlsize 0.4
+  lsize 0.2  lseg 30  ll 25  wl 0.4  fl 0.2  lpow 0.3  nlobes 5  alobes 20  qlobes 0.9
+}
+let extree6 = extree1 {
+  level0 6  nb 4  dotop false  rb0 1.7  ab0 30  qlb 0.64  qab 0.9  stday 30
+  jb 0.6  vpush <0, 0.1, 0>  nroot 6  vroot <1, -0.2, 0>  stdlsize 0.3  ll 7
+}
+let extree7 = extree1 {
+  level0 6  nseg0 10  nb 5  lb0 30  rb0 1.5  ab0 40  qlb 0.65  stdax 20
+  branchproba 0.8  jb 0.5  rootproba 0  leafproba 1  leaflevel 3  lsize 0.34
+}
+
+// ---------------------------------------------------------------- growing
+fn lb(s, level) = s.lb0 * pow(s.qlb, s.level0 - level)
+fn rb(s, level) = s.rb0 * pow(s.qrb, s.level0 - level)
+fn ab(s, level) = s.ab0 * pow(s.qab, s.level0 - level)
+
+// `v` turned `deg` degrees about the unit axis `k`
+fn turn(v, k, deg) = v * cos(radians(deg)) + cross(k, v) * sin(radians(deg)) + k * dot(k, v) * (1 - cos(radians(deg)))
+
+// A direction `ax` degrees off the line p1 → p2, turned `ay` around it (vCone)
+fn vcone(p1, p2, ax, ay) = branch_frame(turn(turn(<0, 1, 0>, <1, 0, 0>, ax), <0, 1, 0>, ay), normalize(p2 - p1))
+fn branch_frame(p, y1) = normalize(p.x * normalize(cross(y1, <0, 0, 1>)) + p.y * y1 + p.z * cross(normalize(cross(y1, <0, 0, 1>)), y1))
+
+fn half_width(s, t) = s.wl * (pow(max(sin(t * 3.14159265), 0), s.lpow) * (2 + pow(sin(t * 3.14159265 * s.ndents), 2))) / 3
+
+// One leaflet, scaled by `sc` and turned `a` degrees about the stalk's axis.
+fn leaflet(s, sc, a) = mesh {
+  let pl = <0, 0, 0>
+  for j in 0..s.lseg + 1 {
+    let t = j / s.lseg
+    if j > 0 { set pl = pl + s.ll / s.lseg * turn(<0, 0, 1>, <1, 0, 0>, pow(t, s.apow) * s.al) }
+    let w = half_width(s, t)
+    vertex turn((pl - <w, 0, 0>) * sc, <0, 0, 1>, a)
+    vertex turn((pl - <0, s.fl * sin(t * 3.14159265), 0>) * sc, <0, 0, 1>, a)
+    vertex turn((pl + <w, 0, 0>) * sc, <0, 0, 1>, a)
+  }
+  for j in 0..s.lseg { for i in 0..2 {
+    let q = 3 * j + i
+    triangle <q, q + 1, q + 4>
+    triangle <q, q + 3, q + 4>
+  } }
+}
+
+// The leaf (MakeLeaf): leaflets on a stalk, hanging from the stalk's end.
+fn leaf(s) = mesh {
+  if s.nlobes > 1 {
+    for j in 0..s.nlobes {
+      leaflet(s, s.qlobes + (1 - s.qlobes) * sin(j * 3.14159265 / (s.nlobes - 1)), -s.alobes / 2 + j * s.alobes / (s.nlobes - 1))
+    }
+  } else {
+    leaflet(s, 1, 0)
+  }
+  let pl = <0, 0, 0>
+  if s.ls > 0 {
+    mesh {
+      for j in 0..s.lseg + 1 {
+        if j > 0 { set pl = pl + s.ls / s.lseg * turn(<0, 0, -1>, <1, 0, 0>, -pow(j / s.lseg, s.apow) * s.as) }
+        vertex pl - <s.ws, 0, 0>
+        vertex pl + <s.ws, 0, 0>
+      }
+      for j in 0..s.lseg {
+        let q = 2 * j
+        triangle <q, q + 1, q + 3>
+        triangle <q, q + 2, q + 3>
+      }
+    }
+  }
+  translate <0, -pl.y, -pl.z>
+  scale s.lsize
+  rotate <0, 180, 0>
+}
+
+// A branch and all that grows on it (MakeBranch). `bark` true gives the
+// wood, false the leaves (`lf`): the same random numbers (from `id`) grow
+// the same tree both times.
+fn branch(s, lf, bark, level, pos, vb, top, id) = mesh {
+  let nseg = max(1, s.nseg0 - s.level0 + level)
+  let len = lb(s, level) / nseg
+  let push = select(length(s.vpush) > 0, s.vpush / max(length(s.vpush), 1e-9), <0, 0, 0>)
+  let pts = [pos]
+  let p = pos
+  for i in 0..nseg {
+    let r = id * 32 + i
+    let vg = normalize(<0.5 - rand(r, 1), 0.5 - rand(r, 2), 0.5 - rand(r, 3)>)
+    let q = p + len * normalize(vb + push * i / nseg * s.fpush + vg * s.fgnarl) * (1 + (0.5 - rand(r, 4)) * s.stdlseg)
+    set q = <q.x, select(q.y < s.aboveground, s.aboveground + rand(r, 5) * i / nseg, q.y), q.z>
+    set q = <q.x, select(q.y > s.belowsky, s.belowsky - rand(r, 6) * i / nseg, q.y), q.z>
+    if !bark && level <= s.leaflevel && rand(r, 7) <= s.leafproba {
+      lf {
+        scale 1 + s.stdlsize * rand(r, 8)
+        rotate <0, 0, s.alz0 * (0.5 - rand(r, 9))>
+        rotate <s.alx0 + s.stdalx * (0.5 - rand(r, 10)), 0, 0>
+        rotate <0, degrees(atan2(q.x - p.x, q.z - p.z + 0.0001)) - 180, 0>
+        translate q
+      }
+    }
+    set pts = pts + [q]
+    set p = q
+  }
+  if bark {
+    sweep { path pts  radius rb(s, level)  taper s.qrb  sides select(level > 4, 14, select(level > 2, 8, 5))  segments 3 * nseg }
+  }
+  if level > 1 {
+    // it goes on ...
+    branch(s, lf, bark, level - 1, pts[nseg], vcone(pts[nseg - 1], pts[nseg], ab(s, level) + s.stdax * (0.5 - rand(id, 1)), s.stday * (0.5 - rand(id, 2))), false, id * 8 + 1)
+    // ... and branches
+    for j in 1..s.nb {
+      if rand(id, 10 + j) <= s.branchproba {
+        let i = floor(floor(s.jb * nseg) + rand(id, 20 + j) * (nseg - floor(s.jb * nseg)))
+        let dir = vcone(pts[i], pts[i + 1], ab(s, level) + s.stdax * (0.5 - rand(id, 30 + j)), j * 360 / s.nb + s.stday * (0.5 - rand(id, 40 + j)))
+        branch(s, lf, bark, level - 1, pts[i] + (pts[i + 1] - pts[i]) * rand(id, 50 + j), dir, false, id * 8 + 1 + j)
+      }
+    }
+  }
+  if top && level == s.level0 {
+    branch(s, lf, bark, level - 1, pts[nseg], vcone(pts[nseg - 1], pts[nseg], s.stdax * (0.5 - rand(id, 3)), s.stday * (0.5 - rand(id, 4))), true, id * 8 + 6)
+  }
+  if level == s.level0 {
+    for i in 0..nseg {
+      if rand(id, 60 + i) <= s.twigproba {
+        let dir = vcone(pts[i], pts[i + 1], ab(s, level) + s.stdax * (0.5 - rand(id, 80 + i)), 360 * (0.5 - rand(id, 100 + i)))
+        branch(s, lf, bark, 1, pts[i] + (pts[i + 1] - pts[i]) * rand(id, 120 + i), dir, false, id * 1000 + 7 + i)
+      }
+    }
+    if bark && s.rootproba > 0 {
+      for i in 0..s.nroot {
+        if rand(id, 140 + i) <= s.rootproba {
+          let rt = root(s, level - 1, s.yroot, s.vroot, id * 1000 + 500 + i)
+          rt { rotate <0, i * 360 / s.nroot + s.stday * (0.5 - rand(id, 160 + i)), 0> }
+        }
+      }
+    }
+  }
+}
+
+// Two levels of roots that taper to nothing and stay at or under the ground (MakeRoot).
+fn root(s, level, pos, vb, id) = mesh {
+  let nseg = max(1, s.nseg0 - s.level0 + level)
+  let len = lb(s, level) / nseg
+  let pts = [pos]
+  let p = pos
+  for i in 0..nseg {
+    let r = id * 32 + i
+    let vg = normalize(<(0.5 - rand(r, 1)) * 2, 0.5 - rand(r, 2), 2 * (0.5 - rand(r, 3))>)
+    let vp = select(i == 0, <0, 0, 0>, <0, -1, 0>)
+    let q = p + len * normalize(vb + vp * 0.2 + vg * s.fgnarl) * (1 + (0.5 - rand(r, 4)) * s.stdlseg)
+    set q = <q.x, select(q.y > 0 && i / nseg >= 0.3, 0, q.y), q.z>
+    set pts = pts + [q]
+    set p = q
+  }
+  sweep { path pts  radius rb(s, level)  taper 0.05  sides 8  segments 3 * nseg }
+  if level > s.level0 - 2 {
+    for j in 0..s.nb {
+      if rand(id, 10 + j) <= s.branchproba {
+        let i = floor(floor(s.jb * nseg) + j * (nseg - floor(s.jb * nseg)) / s.nb)
+        let d = vcone(pts[i], pts[i + 1], ab(s, level) + s.stdax * (0.5 - rand(id, 30 + j)), 360 * (0.5 - rand(id, 40 + j)))
+        root(s, level - 1, pts[i] + (pts[i + 1] - pts[i]) * rand(id, 50 + j), <d.x, select(d.y > 0, -rand(id, 60 + j) * d.y, d.y), d.z>, id * 8 + 1 + j)
+      }
+    }
+  }
+}
+
+fn wood(s, seed) = branch(s, leaf(s), true, s.level0, <0, 0, 0>, <0, 1, 0>, s.dotop, seed)
+fn foliage(s, seed) = branch(s, leaf(s), false, s.level0, <0, 0, 0>, <0, 1, 0>, s.dotop, seed)
+
+// ---------------------------------------------------------------- the forest
+// Leaves and bark vary with position, so copies of one tree differ a little.
+fn leafy(p, a, b) = mix(a, b, smoothstep(-0.5, 0.5, noise(p * 0.35) + 0.4 * noise(p * 2.1)))
+fn leaves1(p) = leafy(p, #3f6a24, #6f8f2e)
+fn leaves2(p) = leafy(p, #4c7230, #7a9440)
+fn leaves3(p) = leafy(p, #5f8a2a, #93a83a)
+fn leaves4(p) = leafy(p, #46682c, #6f8a34)
+fn leaves5(p) = leafy(p, #6a8c34, #a0b048)
+fn leaves6(p) = leafy(p, #4a7428, #7c9a34)
+fn leaves7(p) = leafy(p, #36602a, #5e8430)
+fn bark_color(p) = mix(#3e3226, #6a5a48, 0.5 + 0.5 * noise(p * <8, 1, 8>))
+let bark = material { color bark_color  roughness 0.9 }
+
+// the forest floor: leaf litter, moss and bare earth
+fn floor_color(p) = mix(mix(#6a5236, #8a7a46, smoothstep(-0.3, 0.4, fbm(p * 0.4, 4))), mix(#55752c, #7e9440, 0.5 + 0.5 * noise(p * 1.7)), smoothstep(-0.25, 0.35, fbm(p * 0.11 + <3, 0, 7>, 4)))
+plane { material { color floor_color  roughness 1 } }
+
+// Each kind: a species, its size in meters per unit, its leaves and
+// the seeds of the individuals grown.
+let kinds = [
+  [extree1, 0.24, material { color leaves1  roughness 0.55 }, [11, 12]],
+  [extree6, 0.26, material { color leaves6  roughness 0.55 }, [21, 22]],
+  [extree7, 0.22, material { color leaves7  roughness 0.55 }, [31, 32]],
+  [extree3, 0.22, material { color leaves3  roughness 0.55 }, [41]],
+  [extree2, 0.11, material { color leaves2  roughness 0.55 }, [51]],
+  [extree4, 0.12, material { color leaves4  roughness 0.55 }, [61]],
+  [extree5, 0.17, material { color leaves5  roughness 0.55 }, [71]],
+]
+// grow each individual once: [wood, foliage, size, leaf material]
+let trees = []
+for k in kinds {
+  for sd in k[3] {
+    set trees = trees + [[wood(k[0], sd), foliage(k[0], sd), k[1], k[2]]]
+  }
+}
+// which individuals go where: canopy trees, then the smaller ones
+let canopy = [0, 1, 2, 3, 4, 5]
+let small = [6, 7, 8, 8]
+let willow = 9
+
+// a glade: open around `glade`, trees on a jittered grid beyond it, and
+// smaller trees and bushes at its edge. Each spot: [which tree, where,
+// turned, how big].
+let glade = <0, 0, 21>
+let spots = [[willow, <-9, 0, 15>, 210, 1], [willow, <10, 0, 27>, 30, 1.1]]
+for j in 0..26 { for i in 0..23 {
+  let id = j * 23 + i
+  let pos = <(i - 11 + rand(id, 1) * 0.9) * 4.5, 0, -6 + (j + rand(id, 2) * 0.9) * 4.5>
+  let d = length(pos - glade)
+  if d > 15 && pos.z > 9 && rand(id, 3) < 0.8 {   // none behind the camera (their shade)
+    set spots = spots + [[canopy[floor(rand(id, 4) * 6)], pos, 360 * rand(id, 5), 0.85 + 0.3 * rand(id, 6)]]
+  }
+  if d > 11 && d < 18 && pos.z > 9 && rand(id, 7) < 0.6 {
+    let q = pos + <2.2, 0, 1.4> * (rand(id, 8) - 0.5)
+    set spots = spots + [[small[floor(rand(id, 9) * 4)], q, 360 * rand(id, 10), 0.8 + 0.4 * rand(id, 11)]]
+  }
+}}
+// out in the glade: a young tree and a few bushes
+set spots = spots + [
+  [6, <-6.5, 0, 24>, 40, 0.9],
+  [8, <4.5, 0, 14>, 0, 0.8], [8, <-2.5, 0, 18.5>, 120, 0.6], [8, <2, 0, 29>, 250, 1],
+  [7, <7.5, 0, 22>, 70, 0.9], [7, <-9.5, 0, 29>, 300, 1],
+]
+for sp in spots {
+  let t = trees[sp[0]]
+  let w = t[0]
+  let f = t[1]
+  w { scale sp[3] * t[2]  rotate <0, sp[2], 0>  translate sp[1]  material bark }
+  f { scale sp[3] * t[2]  rotate <0, sp[2], 0>  translate sp[1]  material t[3] }
+}

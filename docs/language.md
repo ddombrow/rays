@@ -61,6 +61,18 @@ Read a block's properties with a dot: `ball.radius`, `gold.metallic`. If
 a property is given twice, the last one counts. Transforms aren't applied:
 `sphere { center <1, 0, 0>  translate <5, 0, 0> }.center` is `<1, 0, 0>`.
 
+A **`params`** block holds any properties you like and is never drawn: a
+set of named values to hand to a function. Copy it with overrides like any
+block:
+
+```
+let oak = params { height 12  spread 35  leafy true }
+let young_oak = oak { height 5 }
+fn tree(p) = cylinder { from <0, 0, 0>  to <0, p.height, 0>  radius 0.02 * p.height }
+tree(oak)
+tree(young_oak)
+```
+
 ### Changing variables: `set`
 
 `let` makes a new variable; `set` changes an existing one, where it was
