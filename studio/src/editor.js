@@ -205,14 +205,19 @@ async function save() {
   }
 }
 
-// GPU or CPU rendering, remembered per browser
-const gpu = $("gpu");
-gpu.checked = localStorage.getItem("rays.gpu") !== "0";
-gpu.addEventListener("change", () => localStorage.setItem("rays.gpu", gpu.checked ? "1" : "0"));
+// CPU, GPU or Cycles, remembered per browser
+const engine = $("engine");
+{
+  const old = localStorage.getItem("rays.gpu"); // before the engine menu
+  const want = localStorage.getItem("rays.engine") ?? (old === "0" ? "cpu" : "gpu");
+  const option = [...engine.options].find((o) => o.value === want && !o.disabled);
+  if (option) engine.value = want;
+}
+engine.addEventListener("change", () => localStorage.setItem("rays.engine", engine.value));
 
 async function render(preview) {
   try {
-    const result = await post("/api/render", { file, source: source.value, preview, gpu: gpu.checked });
+    const result = await post("/api/render", { file, source: source.value, preview, engine: engine.value });
     showCheck(result);
     if (result.error) {
       log("error", result.error.text, result.error);

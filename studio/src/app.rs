@@ -26,7 +26,7 @@ use crate::components::{
     progress::progress,
     spinner::spinner,
 };
-use crate::features::render_job::{Output, Renders};
+use crate::features::render_job::{Engine, Output, Renders};
 use crate::features::workspace::Workspace;
 
 /// The Geist font family, loaded from Fontsource.
@@ -90,6 +90,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
         Ok(s) => (s, true),
         Err(_) => (NEW_SCENE.to_string(), false),
     };
+    let cycles = crate::features::cycles::binary().is_some();
     // Names the editor colors, straight from the language.
     let names = serde_json::json!({
         "blocks": rays::lang::eval::BLOCK_KINDS,
@@ -108,10 +109,15 @@ async fn home(cx: &Cx) -> Result<impl View> {
                 <span class="flex-1"></span>
                 button(variant: ButtonVariant::Ghost, size: ButtonSize::Sm, attrs: attributes! { id="save" title="Save (Ctrl+S)" },
                     icon(data: iconify_icon!("lucide:save")) "Save" kbd("Ctrl S"))
-                <label class="flex cursor-pointer items-center gap-1.5 px-2 text-sm text-muted-foreground" title="Render on the GPU with hardware ray tracing: much faster, but curved shapes become fine meshes. Off: the exact CPU renderer.">
-                    <input id="gpu" type="checkbox" class="accent-primary" checked=(true) />
-                    "GPU"
-                </label>
+                <select id="engine" class="h-8 rounded-md border border-border bg-background px-2 text-sm text-muted-foreground" title="CPU: the exact renderer. GPU: hardware ray tracing, much faster; curved shapes become fine meshes. Cycles: Blender's renderer, through a USD export, for reference.">
+                    <option value="cpu">"CPU"</option>
+                    <option value="gpu" selected=(true)>"GPU"</option>
+                    if cycles {
+                        <option value="cycles">"Cycles"</option>
+                    } else {
+                        <option value="cycles" disabled=(true)>"Cycles (set RAYS_CYCLES)"</option>
+                    }
+                </select>
                 button(variant: ButtonVariant::Secondary, size: ButtonSize::Sm, attrs: attributes! { id="preview" title="Quick render: half size, 16 samples (Ctrl+Shift+Enter)" },
                     icon(data: iconify_icon!("lucide:eye")) "Preview")
                 button(size: ButtonSize::Sm, attrs: attributes! { id="render" title="Render at full quality and save the PNG (Ctrl+Enter)" },
@@ -264,7 +270,10 @@ struct RenderInput {
     file: Option<String>,
     source: String,
     preview: bool,
-    /// Render on the GPU (falls back to the CPU without one).
+    /// CPU, GPU (falls back to the CPU without one) or Cycles.
+    #[serde(default)]
+    engine: Option<Engine>,
+    /// Older clients: render on the GPU.
     #[serde(default)]
     gpu: bool,
 }
@@ -293,7 +302,8 @@ async fn render(cx: &Cx, Json(input): Json<RenderInput>) -> Result<Json<CheckRes
         _ => None,
     };
     let warnings = rays::render::warnings(&scene);
-    studio.renders.start(scene, base, input.file, out, input.gpu);
+    let engine = input.engine.unwrap_or(if input.gpu { Engine::Gpu } else { Engine::Cpu });
+    studio.renders.start(scene, base, input.file, out, engine);
     Ok(Json(CheckResult { ok: true, summary, warnings, error: None }))
 }
 

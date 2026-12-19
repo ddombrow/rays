@@ -27,11 +27,21 @@ directory, so never expose it publicly (`tailscale funnel`).
 | Esc | stop rendering |
 | Ctrl+S | save |
 
-The **GPU** box in the toolbar (on by default, remembered by the browser)
-renders with hardware ray tracing (`rays render --gpu`): the whole image
-sharpens pass by pass, many times faster. Curved shapes are traced as fine
-meshes there; untick it for the exact CPU renderer, which fills in row by
-row. Without a usable GPU, renders fall back to the CPU and the log says why.
+The engine menu in the toolbar (remembered by the browser) picks the
+renderer:
+
+- **GPU** (default): hardware ray tracing (`rays render --gpu`). The whole
+  image sharpens pass by pass, many times faster. Curved shapes are traced
+  as fine meshes. Without a usable GPU, renders fall back to the CPU and the
+  log says why.
+- **CPU**: the exact renderer; fills in row by row.
+- **Cycles**: Blender's renderer, for reference. The scene goes out as USD
+  (`rays export`) and Cycles' standalone `cycles` binary renders it on the
+  CPU; the image appears when it is done (progress shows samples), and is
+  denoised without guides. Set `RAYS_CYCLES` to the `cycles` binary, or put
+  it on the PATH; otherwise the option is greyed out. Cycles must be built
+  with USD support. Its stock USD reader drops instancing (instanced meshes
+  collapse onto one); `scripts/cycles-usd-instancing.patch` fixes that.
 
 The render pane belongs to the open file: switching files shows that
 file's last saved render (`scene.png`), if there is one. A render of another

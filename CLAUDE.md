@@ -67,8 +67,10 @@ the result and iterate.
   `material.cpp`): area-light intensity = surface radiance, point = W/sr,
   sun `normalize`d; materials carry a `UsdPreviewSurface` and a native
   `cycles:surface` graph. Light bodies are skipped (UsdLux lights draw
-  themselves). Function colors → `displayColor` primvars. Not rendered
-  through Hydra here yet: the tests check structure and composition.
+  themselves). Function colors → `displayColor` primvars. Checked against
+  Cycles' standalone binary (`~/code/cycles`), which needs
+  `scripts/cycles-usd-instancing.patch` to expand instances; it can't read
+  per-instance primvars, so instanced patterned colors get a mean fallback.
 - `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,
   reload on save, `--screenshot` for headless-ish checks. Approximate on
   purpose: metals are flattened (no environment map), glass is just
@@ -81,8 +83,10 @@ the result and iterate.
   `editor.js` is the client: highlighting, live check, render controls. The
   render streams over SSE (`/api/events`); `Renderer::render_live` gives it
   rows as they finish, `GpuRenderer::render_live` passes with the image so
-  far (read back ~4×/s); both can be cancelled. The GPU box picks one
-  (falls back to the CPU); progress is `done`/`total` either way. Needs `cargo install topcoat-cli`
+  far (read back ~4×/s); both can be cancelled. The engine menu picks
+  CPU, GPU (falls back to the CPU) or Cycles (`features/cycles.rs`: USD
+  export → the `cycles` binary from `RAYS_CYCLES` or the PATH → EXR, killed
+  on Stop); progress is `done`/`total` throughout. Needs `cargo install topcoat-cli`
   (Rust 1.99+) for `topcoat asset bundle`; `just serve` does it all.
 - `docs/language.md` — the language reference. **Keep it in sync** with
   `lower.rs` when adding properties or blocks.
@@ -156,9 +160,8 @@ lighting and materials before calling a scene done.
 5. Renderer: ✅ GPU path tracing on meshes (wgpu ray queries, `--gpu`), ✅ denoising (OIDN).
    Next for the GPU: exact analytic primitives in the shader alongside
    hardware triangles, adaptive sampling.
-   ✅ USD export (`rays export`). Next: reference renders through
-   HdCycles (build OpenUSD + Cycles' Hydra delegate), function colors as
-   OSL instead of baked vertex colors.
+   ✅ USD export (`rays export`), rendered by Cycles (also from the studio).
+   Next: function colors as OSL instead of baked vertex colors.
    Then a Cycles-grade BSDF.
 
 Later: height fields from greyscale images (`height_field`, and images

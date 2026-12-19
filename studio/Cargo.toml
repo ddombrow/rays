@@ -9,6 +9,7 @@ publish = false
 rays = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["exr"] }
 futures-util = "0.3"
 tokio = { version = "1.51.1", features = ["macros", "rt-multi-thread"] }
 topcoat = { version = "0.12.1", default-features = false, features = ["asset", "discover", "font-fontsource", "icon-iconify", "router", "runtime", "serve", "sse", "tailwind", "ui", "view"] }

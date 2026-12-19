@@ -9,10 +9,20 @@ use std::time::Instant;
 use rays::gpu::GpuRenderer;
 use rays::render::{self, Image, Renderer, output};
 use rays::scene::Scene;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use rays::glam::DVec3;
+
+/// What renders: the exact CPU tracer, the GPU tracer (meshed), or Cycles
+/// (through a USD export), for reference.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Cpu,
+    Gpu,
+    Cycles,
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,10 +43,10 @@ pub struct Status {
     pub file: Option<String>,
     pub width: u32,
     pub height: u32,
-    /// Progress: rows finished (CPU) or passes (GPU), out of `total`.
+    /// Progress: rows finished (CPU) or samples (GPU, Cycles), out of `total`.
     pub done: u32,
     pub total: u32,
-    /// What renders it: "CPU" or the GPU's name.
+    /// What renders it: "CPU", the GPU's name, or "Cycles".
     pub device: String,
     pub seconds: f64,
     /// Changes whenever the image does.
@@ -97,9 +107,9 @@ impl Renders {
         self.job.lock().unwrap().cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Stop whatever is running and start rendering `scene`, on the GPU
-    /// if `gpu` and one with ray tracing is there, else on the CPU.
-    pub fn start(self: &Arc<Self>, scene: Scene, base: PathBuf, file: Option<String>, out: Option<Output>, gpu: bool) -> u64 {
+    /// Stop whatever is running and start rendering `scene` with `engine`
+    /// (the GPU falls back to the CPU when there is none with ray tracing).
+    pub fn start(self: &Arc<Self>, scene: Scene, base: PathBuf, file: Option<String>, out: Option<Output>, engine: Engine) -> u64 {
         let cancel = Arc::new(AtomicBool::new(false));
         let (w, h) = (scene.settings.width, scene.settings.height);
         let id = {
@@ -120,7 +130,7 @@ impl Renders {
         };
         self.bump();
         let me = self.clone();
-        std::thread::spawn(move || me.run(id, scene, base, out, gpu, &cancel));
+        std::thread::spawn(move || me.run(id, scene, base, out, engine, &cancel));
         id
     }
 
@@ -147,18 +157,21 @@ impl Renders {
         });
     }
 
-    fn run(&self, id: u64, scene: Scene, base: PathBuf, out: Option<Output>, gpu: bool, cancel: &AtomicBool) {
+    fn run(&self, id: u64, scene: Scene, base: PathBuf, out: Option<Output>, engine: Engine, cancel: &AtomicBool) {
         let mut notes = Vec::new();
-        let rendered = if gpu {
-            match self.render_gpu(id, &scene, &base, cancel) {
+        let rendered = match engine {
+            Engine::Gpu => match self.render_gpu(id, &scene, &base, cancel) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     notes.push(format!("GPU unavailable ({e}), rendered on the CPU"));
                     None
                 }
-            }
-        } else {
-            None
+            },
+            Engine::Cycles => match self.render_cycles(id, &scene, &base, cancel) {
+                Ok(r) => Some(r),
+                Err(e) => return self.finish(id, State::Failed, e),
+            },
+            Engine::Cpu => None,
         };
         let rendered = match rendered {
             Some(r) => r,
@@ -204,6 +217,22 @@ impl Renders {
             })
         };
         Ok(r.render_live(on_row, cancel))
+    }
+
+    /// Cycles, through a USD export: progress only, the image comes at the
+    /// end. Ok(None) if stopped.
+    fn render_cycles(&self, id: u64, scene: &Scene, base: &Path, cancel: &AtomicBool) -> Result<Option<Image>, String> {
+        self.update(id, |j| {
+            j.status.device = "Cycles".into();
+            j.status.total = scene.settings.samples.max(1);
+        });
+        let progress = |done: u32, total: u32| {
+            self.update(id, |j| {
+                j.status.done = done;
+                j.status.total = total.max(1);
+            })
+        };
+        crate::features::cycles::render(scene, base, progress, cancel)
     }
 
     /// Meshed, a pass (one sample per pixel) at a time over the whole

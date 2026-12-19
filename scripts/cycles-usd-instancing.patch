@@ -1,0 +1,35 @@
+diff --git a/src/hydra/file_reader.cpp b/src/hydra/file_reader.cpp
+index 8a26cb4ba..4d94b317d 100644
+--- a/src/hydra/file_reader.cpp
++++ b/src/hydra/file_reader.cpp
+@@ -32,6 +32,7 @@
+ #include <pxr/usd/usdGeom/metrics.h>
+ #include <pxr/usdImaging/usdImaging/flattenedDataSourceProviders.h>
+ #include <pxr/usdImaging/usdImaging/materialBindingsResolvingSceneIndex.h>
++#include <pxr/usdImaging/usdImaging/sceneIndices.h>
+ #include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -94,14 +95,17 @@ void HdCyclesFileReader::read(Session *session, const char *filepath, const bool
+ 
+   /* Set up scene index from USD stage for easy consumption.
+    * Do ext computation (e.g. skinning), flattening and resolve material bindings. */
+-  UsdImagingStageSceneIndexRefPtr stage_si = UsdImagingStageSceneIndex::New(nullptr);
+-  stage_si->SetStage(stage);
++  /* UsdImaging's standard chain, which also expands native instances
++   * (instanceable prims) and point instancers. */
++  UsdImagingCreateSceneIndicesInfo create_info;
++  create_info.stage = stage;
++  create_info.addDrawModeSceneIndex = false;
++  const UsdImagingSceneIndices scene_indices = UsdImagingCreateSceneIndices(create_info);
++  UsdImagingStageSceneIndexRefPtr stage_si = scene_indices.stageSceneIndex;
+   stage_si->SetTime(UsdTimeCode::Default());
+ 
+-  HdSceneIndexBaseRefPtr filtered = stage_si;
++  HdSceneIndexBaseRefPtr filtered = scene_indices.finalSceneIndex;
+   filtered = HdSiExtComputationPrimvarPruningSceneIndex::New(filtered);
+-  filtered = HdFlatteningSceneIndex::New(filtered, UsdImagingFlattenedDataSourceProviders());
+-  filtered = UsdImagingMaterialBindingsResolvingSceneIndex::New(filtered, nullptr);
+ 
+   /* Provide DummyHdTask as a task prim to the scene index. */
+   HdRprimCollection collection(HdTokens->geometry, HdReprSelector(HdReprTokens->smoothHull));

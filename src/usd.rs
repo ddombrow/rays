@@ -17,6 +17,13 @@
 //!   meshes as `displayColor` primvars (per face / per vertex);
 //! - a gradient sky is baked to a lat-long `.hdr` next to the output and
 //!   lit by a `DomeLight`; an HDRI sky points at its file.
+//!
+//! Checked by rendering with Cycles' standalone binary (`cycles --background
+//! --width W --height H --output x.exr scene.usdc`; pass the size, and write
+//! EXR: its PNGs skip the sRGB transform). Its USD reader leaves out
+//! UsdImaging's instancing scene indices, so instances collapse onto their
+//! prototype: `scripts/cycles-usd-instancing.patch` fixes that. HdCycles
+//! ignores per-instance primvars, hence the materials' fallback colors.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

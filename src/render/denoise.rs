@@ -37,19 +37,19 @@ fn err(what: &str) -> impl Fn(oidn::Error) -> String + '_ {
 /// Images go through OIDN buffers, which GPU devices need.
 fn beauty(
     device: &oidn::Device,
-    [color, albedo, normal]: [&[f32]; 3],
+    color: &[f32],
+    guides: Option<[&[f32]; 2]>,
     out: &mut [f32],
     w: usize,
     h: usize,
 ) -> Result<(), String> {
     use oidn::sys::*;
     let buf = |v: &[f32], what| device.create_buffer(v).map_err(err(what));
-    let images = [
-        (c"color", buf(color, "color buffer")?),
-        (c"albedo", buf(albedo, "albedo buffer")?),
-        (c"normal", buf(normal, "normal buffer")?),
-        (c"output", buf(out, "output buffer")?),
-    ];
+    let mut images = vec![(c"color", buf(color, "color buffer")?), (c"output", buf(out, "output buffer")?)];
+    if let Some([albedo, normal]) = guides {
+        images.push((c"albedo", buf(albedo, "albedo buffer")?));
+        images.push((c"normal", buf(normal, "normal buffer")?));
+    }
     unsafe {
         let filter = oidnNewFilter(device.raw(), c"RT".as_ptr());
         if filter.is_null() {
@@ -61,13 +61,13 @@ fn beauty(
             oidnSetFilterImage(filter, name.as_ptr(), b.raw(), f3, w, h, 0, 0, 0);
         }
         oidnSetFilterBool(filter, c"hdr".as_ptr(), true);
-        oidnSetFilterBool(filter, c"cleanAux".as_ptr(), true);
+        oidnSetFilterBool(filter, c"cleanAux".as_ptr(), guides.is_some());
         oidnCommitFilter(filter);
         oidnExecuteFilter(filter);
         oidnReleaseFilter(filter);
     }
     device.get_error().map_err(err("color"))?;
-    images[3].1.read_to_slice(out).map_err(err("output"))
+    images[1].1.read_to_slice(out).map_err(err("output"))
 }
 
 /// Name of the physical device `device` runs on, e.g. "Intel(R) Arc(TM)
@@ -90,31 +90,36 @@ fn device_name(device: &oidn::Device) -> String {
     "unknown device".into()
 }
 
-/// Denoise `img.pixels` in place. Returns the name of the device it ran on.
+/// Denoise `img.pixels` in place, guided by `img.albedo` and `img.normal`
+/// unless those are empty (an image from elsewhere: color only). Returns
+/// the name of the device it ran on.
 pub fn denoise(img: &mut Image) -> Result<String, String> {
     let (w, h) = (img.width as usize, img.height as usize);
     let color = padded(&img.pixels, w, h);
-    let mut albedo = padded(&img.albedo, w, h);
-    let mut normal = padded(&img.normal, w, h);
     let (pw, ph) = (w + 2 * PAD, h + 2 * PAD);
     let mut out = vec![0f32; color.len()];
 
     let device = oidn::Device::new().map_err(err("device"))?;
 
-    // 1. prefilter the guides (each denoised on its own)
-    oidn::RayTracing::try_new(&device)
-        .map_err(err("albedo filter"))?
-        .image_dimensions(pw, ph)
-        .filter_in_place(&mut albedo)
-        .map_err(err("albedo"))?;
-    oidn::RayTracing::try_new(&device)
-        .map_err(err("normal filter"))?
-        .image_dimensions(pw, ph)
-        .filter_in_place(&mut normal)
-        .map_err(err("normal"))?;
-
-    // 2. the beauty pass, with clean guides
-    beauty(&device, [&color, &albedo, &normal], &mut out, pw, ph)?;
+    if img.albedo.is_empty() || img.normal.is_empty() {
+        beauty(&device, &color, None, &mut out, pw, ph)?;
+    } else {
+        let mut albedo = padded(&img.albedo, w, h);
+        let mut normal = padded(&img.normal, w, h);
+        // 1. prefilter the guides (each denoised on its own)
+        oidn::RayTracing::try_new(&device)
+            .map_err(err("albedo filter"))?
+            .image_dimensions(pw, ph)
+            .filter_in_place(&mut albedo)
+            .map_err(err("albedo"))?;
+        oidn::RayTracing::try_new(&device)
+            .map_err(err("normal filter"))?
+            .image_dimensions(pw, ph)
+            .filter_in_place(&mut normal)
+            .map_err(err("normal"))?;
+        // 2. the beauty pass, with clean guides
+        beauty(&device, &color, Some([&albedo, &normal]), &mut out, pw, ph)?;
+    }
     if let Err(e) = device.get_error() {
         return Err(format!("denoiser: {e:?}"));
     }
@@ -143,6 +148,13 @@ mod tests {
             albedo: vec![DVec3::splat(0.8); n],
             normal: vec![DVec3::Y; n],
         };
+        denoise(&mut img).unwrap();
+        for p in &img.pixels {
+            assert!((*p - c).abs().max_element() < 0.02, "{p:?}");
+        }
+        // and without guides (an image from another renderer)
+        img.albedo.clear();
+        img.normal.clear();
         denoise(&mut img).unwrap();
         for p in &img.pixels {
             assert!((*p - c).abs().max_element() < 0.02, "{p:?}");
