@@ -81,7 +81,10 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
             continue; // the UsdLux light draws itself
         }
         let mat = &scene.materials[part.material];
-        if part.instances.is_empty() {
+        if part.instances.len() <= 1 {
+            // drawn once: a plain object (a lone mesh placement keeps its
+            // transform, and its colors are taken in world space)
+            let placed = part.instances.first().copied();
             let xf = names.entry(part.object).or_insert_with(|| {
                 let p = format!("/World/{}", object_name(obj, part.object));
                 l.prim(&p, "Xform", Specifier::Def);
@@ -90,7 +93,10 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
             let n = part_count.entry(part.object).or_insert(0);
             let path = format!("{xf}/part_{n}");
             *n += 1;
-            mesh(&mut l, &path, part, Some(&mat.color));
+            mesh(&mut l, &path, part, Some(&mat.color), placed.unwrap_or(DMat4::IDENTITY));
+            if let Some(t) = placed {
+                transform(&mut l, &path, t);
+            }
             bind(&mut l, &path, part.material);
         } else {
             if protos == 0 {
@@ -100,7 +106,7 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
             protos += 1;
             l.prim(&proto, "Xform", Specifier::Def);
             let geo = format!("{proto}/geo");
-            mesh(&mut l, &geo, part, None);
+            mesh(&mut l, &geo, part, None, DMat4::IDENTITY);
             bind(&mut l, &geo, part.material);
             let group = format!("/World/instances_{}", protos - 1);
             l.prim(&group, "Scope", Specifier::Def);
@@ -178,7 +184,8 @@ fn frame(position: DVec3, forward: DVec3, up_hint: DVec3) -> DMat4 {
     DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), position.extend(1.0))
 }
 
-fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>) {
+/// `to_world` places the points, for evaluating patterned colors.
+fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>, to_world: DMat4) {
     l.prim(path, "Mesh", Specifier::Def);
     let points: Vec<gf::Vec3f> = part.positions.iter().map(|p| gf::vec3f(p[0], p[1], p[2])).collect();
     let (mut lo, mut hi) = (gf::vec3f(f32::MAX, f32::MAX, f32::MAX), gf::vec3f(f32::MIN, f32::MIN, f32::MIN));
@@ -200,7 +207,7 @@ fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>)
         let a = l.attr(path, "normals", "normal3f[]", Value::Vec3fVec(n));
         l.meta(&a, "interpolation", Value::Token("vertex".into()));
     }
-    let at = |i: usize| DVec3::from_array(part.positions[i].map(|x| x as f64));
+    let at = |i: usize| to_world.transform_point3(DVec3::from_array(part.positions[i].map(|x| x as f64)));
     match color {
         Some(c @ ColorSource::Checker { .. }) => {
             // per face, from its centroid: cells stay sharp
@@ -342,6 +349,10 @@ fn light(l: &mut Layer, p: &str, light: &Light) {
     };
     l.prim(p, ty, Specifier::Def);
     l.attr(p, "inputs:color", "color3f", Value::Vec3f(v3f(*color)));
+    if matches!(light, Light::Sphere { .. } | Light::Rect { .. } | Light::Disk { .. }) {
+        // rays draws these lights' bodies; HdCycles reads this to do the same
+        l.attr(p, "visibleInPrimaryRay", "bool", Value::Bool(true));
+    }
     let f = |x: f64| Value::Float(x as f32);
     // Area lights: intensity = radiance without the color (Light::radiance).
     let radiance = |power: f64, area: f64| power / (PI * area);
@@ -605,6 +616,22 @@ mod tests {
         assert_eq!(text.matches("def Mesh").count(), 1, "{text}");
         assert_eq!(text.matches("instanceable = true").count(), 5, "{text}");
         assert!(text.contains("prepend references = </Prototypes/proto_0>"), "{text}");
+    }
+
+    #[test]
+    fn a_mesh_placed_once_is_a_plain_object() {
+        let text = export_text(
+            r#"
+            let tri = mesh { vertices [<0,0,0>, <1,0,0>, <0,1,0>]  triangles [<0,1,2>] }
+            fn c(p) = mix(#000, #fff, p.x)
+            tri { rotate <0, 90, 0>  translate <5, 0, 0>  material { color c } }
+            "#,
+        );
+        assert!(!text.contains("instanceable"), "{text}");
+        assert!(text.contains("def Xform \"mesh_0\""), "{text}");
+        assert!(text.contains("(0, 1, 0, 0), (1, 0, 2.22"), "rotation kept: {text}");
+        assert!(text.contains("(5, 0, 0, 1) )"), "translation kept: {text}");
+        assert!(text.contains("interpolation = \"vertex\""), "per-vertex colors: {text}");
     }
 
     #[test]
