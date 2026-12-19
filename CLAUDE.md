@@ -152,7 +152,10 @@ lighting and materials before calling a scene done.
   MadPipe (`downloads/madpipe.zip`) are CC-BY 2.0: portable with credit to
   Gilles Tran. MakeSnow (page 35, `trace` + blob), MakeCloud (page 36, df3
   media), ExtrudeSpline (page 22, sweep a profile spline along a path —
-  phase 4). Check each file's header for its license before porting.
+  phase 4). MakeTree (`downloads/maketree.zip`, CC-BY 2.0) is ported in
+  `examples/tree.ray`. Check each file's header for its license before porting.
+- Friedrich Lohmüller's POV-Ray tutorials (f-lohmueller.de; plants, POV-Tree
+  texturing): no license stated, design reference only.
 
 ## Roadmap
 
