@@ -14,7 +14,8 @@ USAGE:
   rays check  <scene.ray>                        parse and validate only
   rays compile <scene.ray> [-o scene.json]       print the scene IR as JSON
   rays export <scene.ray> [-o scene.usda]        write USD (.usda text, .usdc/.usd
-                                                 binary): meshed, with UsdLux lights
+                                                 binary): meshed, with UsdLux lights;
+                                                 or Cycles XML (-o scene.xml)
 
 RENDER OPTIONS:
   -o, --output <file.png>   output path (default: scene name + .png)
@@ -128,7 +129,11 @@ fn run(a: Args) -> Result<(), String> {
             let out = a.output.clone().unwrap_or_else(|| a.input.with_extension("usda"));
             let base = a.input.parent().unwrap_or(Path::new("."));
             let t = Instant::now();
-            let notes = rays::usd::export(&scene, base, &out)?;
+            let notes = if out.extension().is_some_and(|e| e == "xml") {
+                rays::cycles_xml::export(&scene, base, &out)?
+            } else {
+                rays::usd::export(&scene, base, &out)?
+            };
             if !a.quiet {
                 println!("wrote {} ({:.1}s)", out.display(), t.elapsed().as_secs_f64());
                 for n in notes {

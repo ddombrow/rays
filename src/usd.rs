@@ -52,7 +52,7 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
 }
 
 /// Segments around a full circle when meshing (the GPU uses the same).
-const DETAIL: Detail = Detail { segments: 128, plane_extent: 5000.0 };
+pub(crate) const DETAIL: Detail = Detail { segments: 128, plane_extent: 5000.0 };
 
 fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Result<sdf::Data, String> {
     let mut l = Layer::new();
@@ -441,19 +441,7 @@ fn sky(l: &mut Layer, scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<St
             l.attr(p, "inputs:color", "color3f", Value::Vec3f(v3f(*color)));
         }
         Sky::Gradient { .. } => {
-            // bake it: it only depends on height, so orientation is moot
-            let env = crate::render::sky::Env::new(&scene.sky, base)?;
-            let (w, h) = (256u32, 128u32);
-            let mut img = image::Rgb32FImage::new(w, h);
-            for y in 0..h {
-                let theta = (y as f64 + 0.5) / h as f64 * std::f64::consts::PI;
-                let c = env.eval(DVec3::new(theta.sin(), theta.cos(), 0.0));
-                for x in 0..w {
-                    img.put_pixel(x, y, image::Rgb([c.x as f32, c.y as f32, c.z as f32]));
-                }
-            }
-            let file = sibling(out, "sky.hdr");
-            img.save(&file).map_err(|e| format!("can't write {}: {e}", file.display()))?;
+            let file = bake_gradient(scene, base, out)?;
             notes.push(format!("the gradient sky is baked to {}, which the layer refers to", file.display()));
             l.prim(p, "DomeLight", Specifier::Def);
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
@@ -473,6 +461,25 @@ fn sky(l: &mut Layer, scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<St
         }
     }
     Ok(())
+}
+
+/// Bakes a gradient sky to a lat-long `.hdr` next to `out`
+/// (`scene.usda` → `scene.sky.hdr`). It only depends on height, so the
+/// lat-long convention's orientation is moot.
+pub(crate) fn bake_gradient(scene: &Scene, base: &Path, out: &Path) -> Result<PathBuf, String> {
+    let env = crate::render::sky::Env::new(&scene.sky, base)?;
+    let (w, h) = (256u32, 128u32);
+    let mut img = image::Rgb32FImage::new(w, h);
+    for y in 0..h {
+        let theta = (y as f64 + 0.5) / h as f64 * std::f64::consts::PI;
+        let c = env.eval(DVec3::new(theta.sin(), theta.cos(), 0.0));
+        for x in 0..w {
+            img.put_pixel(x, y, image::Rgb([c.x as f32, c.y as f32, c.z as f32]));
+        }
+    }
+    let file = sibling(out, "sky.hdr");
+    img.save(&file).map_err(|e| format!("can't write {}: {e}", file.display()))?;
+    Ok(file)
 }
 
 /// `file` as an asset path from the layer `out`: relative when it is in the

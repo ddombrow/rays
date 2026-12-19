@@ -71,6 +71,14 @@ the result and iterate.
   Cycles' standalone binary (`~/code/cycles`), which needs
   `scripts/cycles-usd-instancing.patch` to expand instances; it can't read
   per-instance primvars, so instanced patterned colors get a mean fallback.
+- `src/cycles_xml.rs` — `rays export -o scene.xml`: Cycles' standalone XML
+  format (`~/code/cycles/src/app/cycles_xml.cpp` is the spec). Native
+  Cycles units, so rays' lights carry over unchanged. The format has no
+  instancing (placements are written out in world space) and no vertex
+  colors (function colors ride in the per-corner `tangent` attribute);
+  lights can't be seen by the camera, so their bodies are camera-only
+  emissive meshes. Written rotated to Z-up (`ZUP`) so Cycles' lat-long
+  environment mapping is rays' own.
 - `src/view.rs` — `rays view`: three-d rasterizer preview, orbit camera,
   reload on save, `--screenshot` for headless-ish checks. Approximate on
   purpose: metals are flattened (no environment map), glass is just
@@ -105,7 +113,7 @@ just serve                # browser editor for the human, on 127.0.0.1:3000
 just tailnet              # same, shared on the tailnet via `tailscale serve`
 just preview scene.ray    # quick look (half size, 16 spp)
 just render scene.ray     # full quality → scene.png (add --gpu for the GPU)
-just export scene.ray     # USD → scene.usda (-o scene.usdc for binary)
+just export scene.ray     # USD → scene.usda (-o scene.usdc for binary, -o scene.xml for Cycles XML)
 just test                 # unit tests
 ```
 
@@ -160,7 +168,7 @@ lighting and materials before calling a scene done.
 5. Renderer: ✅ GPU path tracing on meshes (wgpu ray queries, `--gpu`), ✅ denoising (OIDN).
    Next for the GPU: exact analytic primitives in the shader alongside
    hardware triangles, adaptive sampling.
-   ✅ USD export (`rays export`), rendered by Cycles (also from the studio).
+   ✅ USD and Cycles XML export (`rays export`), rendered by Cycles (also from the studio).
    Next: function colors as OSL instead of baked vertex colors.
    Then a Cycles-grade BSDF.
 

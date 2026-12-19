@@ -84,7 +84,7 @@ check scene: setup
 compile scene: setup
     @f="$(just _resolve '{{scene}}')"; {{rays}} compile "$f"
 
-# export to USD for Blender, usdview, Hydra (`-o x.usdc` for binary; default scene.usda)
+# export to USD for Blender, usdview, Hydra (`-o x.usdc` for binary; default scene.usda), or `-o x.xml` for Cycles XML
 export scene *args: setup
     @f="$(just _resolve '{{scene}}')"; {{rays}} export "$f" {{args}}
 

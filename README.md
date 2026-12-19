@@ -80,6 +80,9 @@ difference {
   meshed as for the GPU, with instancing, UsdLux lights and materials
   (a `UsdPreviewSurface`, plus native Cycles nodes that Cycles' Hydra
   delegate uses, so glass and checkers come through exactly).
+  `-o scene.xml` writes Cycles' own XML scene format instead, which a stock
+  Cycles renders (`cycles --width W --height H --output x.exr scene.xml`);
+  it has no instancing, so every placement is written out.
 - **Studio:** a browser editor in the style of the old POV-Ray editor, with
   live error checking and a render window that fills in as it renders,
   built with [Topcoat](https://github.com/tokio-rs/topcoat). See
@@ -117,6 +120,7 @@ just preview blob           # quick half-size look
 just render prairie --gpu   # on the GPU (hardware ray tracing)
 just check my.ray           # validate without rendering
 just export prairie         # examples/prairie.usda, for Blender or usdview
+just export cornell -o cornell.xml   # Cycles XML
 just view my.ray            # live 3D preview window
 just serve                  # browser editor on http://127.0.0.1:3000
 just test
@@ -132,7 +136,7 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS
 5. GPU rendering (✅, on meshes; next, exact primitives on the GPU too), USD
-   export (✅; next, reference renders through Cycles' Hydra delegate), and
+   and Cycles XML export (✅, both checked against Cycles renders), and
    a Cycles-grade BSDF
 
 ## License
