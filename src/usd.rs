@@ -59,10 +59,6 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
     render_settings(&mut l, scene);
 
     l.prim("/World/Looks", "Scope", Specifier::Def);
-    for (i, m) in scene.materials.iter().enumerate() {
-        material(&mut l, &format!("/World/Looks/mat_{i}"), m);
-    }
-
     l.prim("/World/Lights", "Scope", Specifier::Def);
     for (i, light) in scene.lights.iter().enumerate() {
         self::light(&mut l, &format!("/World/Lights/light_{i}"), light);
@@ -75,6 +71,9 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
     let mut part_count: HashMap<usize, usize> = HashMap::new();
     let mut protos = 0;
     let mut proto_color = false;
+    // mean of the patterned colors written per material: the fallback for
+    // readers that can't see them (HdCycles ignores per-instance primvars)
+    let mut mean: HashMap<usize, (DVec3, f64)> = HashMap::new();
     for part in &parts {
         let obj = &scene.objects[part.object];
         if matches!(obj, Node::Primitive { light: Some(_), .. }) {
@@ -93,7 +92,10 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
             let n = part_count.entry(part.object).or_insert(0);
             let path = format!("{xf}/part_{n}");
             *n += 1;
-            mesh(&mut l, &path, part, Some(&mat.color), placed.unwrap_or(DMat4::IDENTITY));
+            if let Some(m) = mesh(&mut l, &path, part, Some(&mat.color), placed.unwrap_or(DMat4::IDENTITY)) {
+                let e = mean.entry(part.material).or_default();
+                *e = (e.0 + m, e.1 + 1.0);
+            }
             if let Some(t) = placed {
                 transform(&mut l, &path, t);
             }
@@ -123,8 +125,10 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
                 l.meta(&p, FieldKey::References.as_str(), Value::ReferenceListOp(ListOp::prepended(vec![r])));
                 transform(&mut l, &p, *t);
                 if !matches!(mat.color, ColorSource::Solid { .. }) {
-                    // one color per placement, taken at its origin
-                    let c = mat.color.at(t.transform_point3(DVec3::ZERO));
+                    // one color per placement: its mean over the placed mesh
+                    let c = placement_color(&mat.color, part, *t);
+                    let e = mean.entry(part.material).or_default();
+                    *e = (e.0 + c, e.1 + 1.0);
                     let a = l.attr(&p, "primvars:displayColor", "color3f[]", Value::Vec3fVec(vec![v3f(c)]));
                     l.meta(&a, "interpolation", Value::Token("constant".into()));
                     proto_color = true;
@@ -133,10 +137,14 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
         }
     }
     if proto_color {
-        notes.push("patterned colors on instanced meshes are one color per placement".into());
+        notes.push("patterned colors on instanced meshes are one color per placement (its mean)".into());
     }
     if scene.materials.iter().any(|m| matches!(m.color, ColorSource::Function { .. })) {
         notes.push("color functions are baked to vertex colors".into());
+    }
+    for (i, m) in scene.materials.iter().enumerate() {
+        let fallback = mean.get(&i).map(|(sum, n)| *sum / *n).unwrap_or(DVec3::splat(0.5));
+        material(&mut l, &format!("/World/Looks/mat_{i}"), m, fallback);
     }
     Ok(l.finish())
 }
@@ -185,7 +193,8 @@ fn frame(position: DVec3, forward: DVec3, up_hint: DVec3) -> DMat4 {
 }
 
 /// `to_world` places the points, for evaluating patterned colors.
-fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>, to_world: DMat4) {
+/// Returns the mean of the patterned colors it wrote, if any.
+fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>, to_world: DMat4) -> Option<DVec3> {
     l.prim(path, "Mesh", Specifier::Def);
     let points: Vec<gf::Vec3f> = part.positions.iter().map(|p| gf::vec3f(p[0], p[1], p[2])).collect();
     let (mut lo, mut hi) = (gf::vec3f(f32::MAX, f32::MAX, f32::MAX), gf::vec3f(f32::MIN, f32::MIN, f32::MIN));
@@ -211,17 +220,37 @@ fn mesh(l: &mut Layer, path: &str, part: &MeshPart, color: Option<&ColorSource>,
     match color {
         Some(c @ ColorSource::Checker { .. }) => {
             // per face, from its centroid: cells stay sharp
-            let cols = part.indices.chunks(3).map(|t| v3f(c.at((at(t[0] as usize) + at(t[1] as usize) + at(t[2] as usize)) / 3.0))).collect();
+            let cols: Vec<gf::Vec3f> = part.indices.chunks(3).map(|t| v3f(c.at((at(t[0] as usize) + at(t[1] as usize) + at(t[2] as usize)) / 3.0))).collect();
+            let m = mean3(&cols);
             let a = l.attr(path, "primvars:displayColor", "color3f[]", Value::Vec3fVec(cols));
             l.meta(&a, "interpolation", Value::Token("uniform".into()));
+            m
         }
         Some(c @ ColorSource::Function { .. }) => {
-            let cols = (0..part.positions.len()).map(|i| v3f(c.at(at(i)))).collect();
+            let cols: Vec<gf::Vec3f> = (0..part.positions.len()).map(|i| v3f(c.at(at(i)))).collect();
+            let m = mean3(&cols);
             let a = l.attr(path, "primvars:displayColor", "color3f[]", Value::Vec3fVec(cols));
             l.meta(&a, "interpolation", Value::Token("vertex".into()));
+            m
         }
-        _ => {}
+        _ => None,
     }
+}
+
+/// The mean of a patterned color over (up to 64 of) a placed mesh's points.
+fn placement_color(color: &ColorSource, part: &MeshPart, t: DMat4) -> DVec3 {
+    let step = part.positions.len().div_ceil(64).max(1);
+    let (mut sum, mut n) = (DVec3::ZERO, 0.0);
+    for p in part.positions.iter().step_by(step) {
+        sum += color.at(t.transform_point3(DVec3::from_array(p.map(|x| x as f64))));
+        n += 1.0;
+    }
+    if n > 0.0 { sum / n } else { color.at(t.transform_point3(DVec3::ZERO)) }
+}
+
+fn mean3(cols: &[gf::Vec3f]) -> Option<DVec3> {
+    let sum = cols.iter().fold(DVec3::ZERO, |s, c| s + DVec3::new(c.x as f64, c.y as f64, c.z as f64));
+    (!cols.is_empty()).then(|| sum / cols.len() as f64)
 }
 
 fn bind(l: &mut Layer, path: &str, material: usize) {
@@ -229,7 +258,8 @@ fn bind(l: &mut Layer, path: &str, material: usize) {
     l.rel(path, "material:binding", &format!("/World/Looks/mat_{material}"));
 }
 
-fn material(l: &mut Layer, path: &str, m: &Material) {
+/// `fallback`: the color where a patterned color's primvar can't be read.
+fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
     l.prim(path, "Material", Specifier::Def);
     let patterned = !matches!(m.color, ColorSource::Solid { .. });
 
@@ -240,6 +270,7 @@ fn material(l: &mut Layer, path: &str, m: &Material) {
         let rd = format!("{path}/DisplayColor");
         shader(l, &rd, "UsdPrimvarReader_float3");
         l.attr(&rd, "inputs:varname", "token", Value::Token("displayColor".into()));
+        l.attr(&rd, "inputs:fallback", "float3", Value::Vec3f(v3f(fallback)));
         l.attr(&rd, "outputs:result", "float3", Value::None);
         l.connect(&ps, "inputs:diffuseColor", "color3f", &format!("{rd}.outputs:result"));
     } else {
@@ -283,6 +314,7 @@ fn material(l: &mut Layer, path: &str, m: &Material) {
             let at = format!("{path}/CyclesDisplayColor");
             shader(l, &at, "cycles_attribute");
             l.attr(&at, "inputs:attribute", "string", Value::String("displayColor".into()));
+            l.attr(&at, "inputs:missing", "color3f", Value::Vec3f(v3f(fallback)));
             l.attr(&at, "outputs:color", "color3f", Value::None);
             l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{at}.outputs:color"));
         }
