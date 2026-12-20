@@ -49,8 +49,9 @@ struct Aux {
 
 /// Mirrors and clear glass show other surfaces; the denoiser guides should
 /// describe what is seen through them, not the mirror itself.
-fn see_through(m: &crate::scene::Material) -> bool {
-    m.roughness < 0.1 && ((1.0 - m.metallic) * m.transmission >= 0.5 || m.metallic >= 0.5)
+/// `alpha`: the BSDF's at the hit (roughness < 0.1 ⇔ alpha < 0.01).
+fn see_through(m: &crate::scene::Material, alpha: f64) -> bool {
+    alpha < 0.01 && ((1.0 - m.metallic) * m.transmission >= 0.5 || m.metallic >= 0.5)
 }
 
 /// Map a linear luminance to a rough display value in [0, 1] (highlight
@@ -269,7 +270,7 @@ impl<'a> Renderer<'a> {
             let bsdf = Bsdf::new(mat, hit.p, hit.n, wo);
             if aux.is_none() {
                 let base = bsdf::base_color(mat, hit.p);
-                if see_through(mat) && depth < 4 {
+                if see_through(mat, bsdf.alpha()) && depth < 4 {
                     aux_tint *= base;
                 } else {
                     let albedo = if mat.emission != DVec3::ZERO { mat.emission.min(DVec3::ONE) } else { base };

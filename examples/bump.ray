@@ -1,7 +1,8 @@
 // Bump: fine relief from height functions, without extra geometry.
 // Mortar joints, the grain of stone, rings on water and the ridges of
 // bark are all `bump` functions; the shapes themselves stay simple.
-// A low sun rakes across the surfaces so the relief shows.
+// A low sun rakes across the surfaces so the relief shows. Around the
+// pond the paving is wet: a roughness function makes it glossy.
 
 settings { width 1280  height 720  samples 128 }
 
@@ -31,10 +32,21 @@ fn brick_color(p) = mix(#8a4532, #bf7d5c, 0.5 + 0.6 * brick_id(p) + 0.15 * fbm(p
 // a pond is cut out of the paving
 let pond = <0.9, 0, 2.3>
 let pond_r = 1.25
+// splashed bricks around it: 0 where wet, 1 where dry, with a ragged edge;
+// water lingers in the joints a little further out
+fn from_pond(p) = length(<p.x - pond.x, 0, p.z - pond.z>) - pond_r
+fn splash(p) = smoothstep(0.25, 0.8, from_pond(p) + 0.3 * fbm(p * 2.5, 3) - 0.25 * (1 - smoothstep(0, 0.012, joint(p))))
+// shallow puddles further out, where the paving dips
+fn puddle(p) = smoothstep(0.1, 0.18, fbm(<p.x * 0.6 + 3.1, 0, p.z * 0.9 - 1.7>, 3))
+fn dry(p) = min(splash(p), 1 - puddle(p))
+fn paving(p) = brick_color(p) * mix(0.5, 1, dry(p))
+fn paving_roughness(p) = mix(0.03, 0.8, dry(p))
+// water fills the joints: puddles are flat
+fn wet_bricks(p) = bricks(p) * mix(0.1, 1, max(dry(p), 1 - puddle(p)))
 difference {
   box { min <-8, -0.4, -5>  max <8, 0, 14> }
   cylinder { from pond + <0, -0.3, 0>  to pond + <0, 0.1, 0>  radius pond_r }
-  material { color brick_color  roughness 0.8  bump bricks }
+  material { color paving  roughness paving_roughness  bump wet_bricks }
 }
 
 // ---------------------------------------------------------------- stone

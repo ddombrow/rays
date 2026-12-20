@@ -112,6 +112,9 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
     if scene.materials.iter().any(|m| m.bump.is_some()) {
         notes.push("bump functions aren't exported yet: those surfaces are smooth".into());
     }
+    if scene.materials.iter().any(|m| m.roughness_fn.is_some()) {
+        notes.push("roughness functions aren't exported: those surfaces use the material's plain `roughness`".into());
+    }
     if parts.iter().any(|p| p.instances.len() > 1) {
         notes.push(format!("Cycles XML has no instancing: {written} meshes written out in full"));
     }

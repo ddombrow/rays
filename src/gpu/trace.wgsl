@@ -57,7 +57,7 @@ struct Material {
     kind: u32,       // 0 solid, 1 checker, 2 function
     func: u32,
     bump: u32,       // 1 + index of the bump function; 0 for none
-    _p1: u32,
+    rough: u32,      // 1 + index of the roughness function; 0 for none
 }
 
 struct Light {
@@ -302,9 +302,10 @@ fn bump_normal(n: vec3f, g: vec3f, wo: vec3f) -> vec3f {
     return normalize(ns + wo * (min_cos - c));
 }
 
-fn see_through(m: Material) -> bool {
+// `alpha`: the BSDF's at the hit (roughness < 0.1 ⇔ alpha < 0.01).
+fn see_through(m: Material, alpha: f32) -> bool {
     let metallic = m.params.x;
-    return m.params.y < 0.1 && ((1.0 - metallic) * m.params.z >= 0.5 || metallic >= 0.5);
+    return alpha < 0.01 && ((1.0 - metallic) * m.params.z >= 0.5 || metallic >= 0.5);
 }
 
 // ---------------------------------------------------------------- bsdf
@@ -378,7 +379,12 @@ fn reflect_about(v: vec3f, n: vec3f) -> vec3f {
 fn make_bsdf(m: Material, p: vec3f, n_in: vec3f, ng: vec3f, front: bool, wo: vec3f) -> Bsdf {
     var b: Bsdf;
     let metallic = m.params.x;
-    let roughness = m.params.y;
+    var roughness = m.params.y;
+    if m.rough != 0u {
+        // NaN → 0, as Cycles' saturatef (and the CPU) do
+        let r = color_fn(m.rough - 1u, p).x;
+        roughness = select(0.0, clamp(r, 0.0, 1.0), r == r);
+    }
     let transmission = m.params.z;
     var n = n_in;
     if m.bump != 0u {
@@ -798,7 +804,7 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
         let pattern_p = hit.p + hit.ng * (4e-6 * hit.scale + 2e-5);
         let b = make_bsdf(mat, pattern_p, n, ng, front, wo);
         if !has_aux {
-            if see_through(mat) && depth < 4u {
+            if see_through(mat, b.alpha) && depth < 4u {
                 aux_tint *= b.albedo;
             } else {
                 has_aux = true;

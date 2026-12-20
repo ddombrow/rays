@@ -250,6 +250,33 @@ fn bump_materials() {
 }
 
 #[test]
+fn roughness_functions() {
+    let s = ok(r#"
+        fn wet(p) = 0.2 + 0.3 * noise(p * 4)
+        fn fixed(p) = 0.25
+        fn wild(p) = 3 * p.x
+        sphere { material { roughness wet } }
+        sphere { material { roughness fixed } }
+        sphere { material { roughness wild } }
+    "#);
+    let funcs: Vec<_> = s.materials.iter().filter(|m| m.roughness_fn.is_some()).collect();
+    assert_eq!(funcs.len(), 2, "a constant function is a plain number");
+    assert!(s.materials.iter().any(|m| m.roughness_fn.is_none() && m.roughness == 0.25));
+    let p = glam::DVec3::new(0.3, 0.1, -0.2);
+    let r = funcs[0].roughness_at(p);
+    assert!((r - (0.2 + 0.3 * rays_noise(p * 4.0))).abs() < 1e-12);
+    // clamped to [0, 1] at each point, as Cycles does
+    assert_eq!(funcs[1].roughness_at(glam::DVec3::new(1.0, 0.0, 0.0)), 1.0);
+    assert_eq!(funcs[1].roughness_at(glam::DVec3::new(-1.0, 0.0, 0.0)), 0.0);
+    fails("fn c(p) = <1, 0, 0>\nsphere { material { roughness c } }", 2, 21, &["a roughness function must return a number"]);
+    fails("sphere { material { roughness 2 } }", 1, 21, &["between 0 and 1"]);
+}
+
+fn rays_noise(p: glam::DVec3) -> f64 {
+    crate::func::noise(p).0
+}
+
+#[test]
 fn misplaced_blocks() {
     fails("radius 1", 1, 1, &["unexpected property `radius` at the top level"]);
     fails("material { }", 1, 1, &["a material on its own does nothing"]);

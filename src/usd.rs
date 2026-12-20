@@ -328,7 +328,16 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
         }
     }
     l.attr(&bsdf, "inputs:metallic", "float", Value::Float(m.metallic as f32));
-    l.attr(&bsdf, "inputs:roughness", "float", Value::Float(m.roughness as f32));
+    match &m.roughness_fn {
+        // Cycles clamps it to [0, 1] itself, as rays does
+        Some(f) => {
+            let r = cycles_func(l, &format!("{path}/CyclesRoughness"), f).remove(0);
+            input(l, &bsdf, "inputs:roughness", r);
+        }
+        None => {
+            l.attr(&bsdf, "inputs:roughness", "float", Value::Float(m.roughness as f32));
+        }
+    }
     l.attr(&bsdf, "inputs:ior", "float", Value::Float(m.ior as f32));
     l.attr(&bsdf, "inputs:transmission_weight", "float", Value::Float(m.transmission as f32));
     if m.emission != DVec3::ZERO {
@@ -833,6 +842,17 @@ mod tests {
         }
         assert!(text.contains("inputs:normal.connect"));
         openusd::usda::parser::Parser::new(&text).parse().unwrap();
+    }
+
+    #[test]
+    fn roughness_function_feeds_the_bsdf() {
+        let text = export_text(
+            "camera { position <0,1,-3>  look_at <0,0,0> }
+            fn wet(p) = 0.2 + 0.3 * noise(p * 4)
+            plane { material { roughness wet } }",
+        );
+        assert!(text.contains("CyclesRoughness_"));
+        assert!(text.contains("inputs:roughness.connect"));
     }
 
     #[test]

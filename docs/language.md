@@ -584,7 +584,7 @@ material gold { roughness 0.4 }            // a preset, modified
 | property | default | |
 |---|---|---|
 | `color` | 0.8 gray | base color, `checker(a, b, size)`, or a function of the point (below) |
-| `roughness` | 0.5 | 0 = mirror-smooth, 1 = fully matte |
+| `roughness` | 0.5 | 0 = mirror-smooth, 1 = fully matte; or a function of the point (below) |
 | `metallic` | 0 | 1 = metal (`color` tints reflections) |
 | `transmission` | 0 | 1 = glass-like (`color` tints transmitted light) |
 | `ior` | 1.5 | index of refraction for transmission (water 1.33, diamond 2.42) |
@@ -643,6 +643,23 @@ bigger relief, model it (`isosurface`, `mesh`). The USD export gives Cycles
 bump functions (and color functions) as graphs of its own math and noise
 nodes, so Cycles computes the same relief. `rays view`, USD's preview
 surface and the Cycles XML export ignore bump.
+
+### Varying roughness
+
+`roughness` also takes a function of the point returning a number: wet
+patches, polished wear, rust on metal. Values are clamped to 0..1 at each
+point (as in Cycles), so a function may overshoot to make sharp edges.
+
+```
+fn puddles(p) = smoothstep(0.1, 0.25, fbm(p * 0.8, 3))         // 0 in puddles
+plane { material { color #6b6560  roughness puddles } }      // a mirror where it's wet
+fn worn(p) = 0.15 + 0.5 * smoothstep(0.2, 0.6, noise(p * 6))   // polished patches
+box { material { metallic 1  color #b08d57  roughness worn } }
+```
+
+Wet things are also darker: use the same function in the color, e.g.
+`fn ground(p) = mix(#3a3633, #6b6560, puddles(p))`. Previews (`rays view`,
+USD's preview surface) show such surfaces at roughness 0.5.
 
 ## Tips for good images
 

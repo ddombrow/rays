@@ -111,7 +111,8 @@ impl Bsdf {
             None => ng,
         };
         let albedo = base_color(m, p);
-        let alpha = (m.roughness * m.roughness).max(1e-4);
+        let r = m.roughness_at(p);
+        let alpha = (r * r).max(1e-4);
         let p_trans = (1.0 - m.metallic) * m.transmission;
         let n_v = n.dot(wo).max(1e-6);
         let spec_f = schlick(DVec3::splat(0.04).lerp(albedo, m.metallic), n_v);
@@ -129,6 +130,11 @@ impl Bsdf {
             p_trans,
             p_spec,
         }
+    }
+
+    /// GGX alpha: roughness², at least 1e-4.
+    pub fn alpha(&self) -> f64 {
+        self.alpha
     }
 
     pub fn normal(&self) -> DVec3 {

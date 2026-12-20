@@ -183,6 +183,21 @@ pub struct Material {
     /// gradient tilts the shading normal; `bump_strength` is folded in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bump: Option<Func>,
+    /// Roughness as a function of the point, clamped to [0, 1] (as Cycles
+    /// does); `roughness` then only serves previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_fn: Option<Func>,
+}
+
+impl Material {
+    /// Roughness at world point `p`.
+    pub fn roughness_at(&self, p: DVec3) -> f64 {
+        match &self.roughness_fn {
+            // NaN → 0 and ∞ → 1, as Cycles' saturatef
+            Some(f) => f.value(p).max(0.0).min(1.0),
+            None => self.roughness,
+        }
+    }
 }
 
 impl Default for Material {
@@ -195,6 +210,7 @@ impl Default for Material {
             ior: 1.5,
             emission: DVec3::ZERO,
             bump: None,
+            roughness_fn: None,
         }
     }
 }

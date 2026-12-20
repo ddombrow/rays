@@ -74,7 +74,8 @@ struct GpuMaterial {
     func: u32,
     /// 1 + index of the bump function, or 0 for none.
     bump: u32,
-    _pad: u32,
+    /// 1 + index of the roughness function, or 0 for none.
+    rough: u32,
 }
 
 #[repr(C)]
@@ -118,7 +119,7 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
         kind: 0,
         func: 0,
         bump: 0,
-        _pad: 0,
+        rough: 0,
     };
     match &m.color {
         ColorSource::Solid { color } => g.a = v4(*color, 1.0),
@@ -136,6 +137,10 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
     if let Some(f) = &m.bump {
         funcs.push(f);
         g.bump = funcs.len() as u32;
+    }
+    if let Some(f) = &m.roughness_fn {
+        funcs.push(f);
+        g.rough = funcs.len() as u32;
     }
     g
 }
@@ -594,6 +599,52 @@ mod tests {
         for k in 0..3 {
             assert!((mg[k] / mc[k] - 1.0).abs() < 0.03, "GPU {mg:?} vs CPU {mc:?}");
         }
+    }
+
+    /// A roughness function: stripes of mirror and matte metal reflecting
+    /// a bright light, compared block by block (8×8 pixel means).
+    #[test]
+    fn roughness_function_matches_the_cpu() {
+        let src = r#"
+            settings { width 96 height 64 samples 256  denoise false }
+            camera { position <0, 1.5, 3>  look_at <0, 0, 0>  fov 50 }
+            sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+            sphere_light { center <0, 1.5, -2>  radius 0.3  power 2000 }
+            fn polish(p) = 0.5 + 0.6 * sin(p.x * 6 + 2 * noise(p * 3))
+            plane { material { metallic 1  color #d0d0d0  roughness polish } }
+            sphere { center <0.8, 0.4, -0.5>  radius 0.4  material { color #c03020 } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let block = |img: &Image, bx: usize, by: usize| {
+            let mut sum = DVec3::ZERO;
+            for y in by * 8..by * 8 + 8 {
+                for x in bx * 8..bx * 8 + 8 {
+                    sum += img.pixels[y * img.width as usize + x];
+                }
+            }
+            sum / 64.0
+        };
+        let (mut err, mut total) = (0.0, 0.0);
+        for by in 0..8 {
+            for bx in 0..12 {
+                let (a, b) = (block(&g, bx, by), block(&c, bx, by));
+                err += (a - b).abs().element_sum();
+                total += b.element_sum();
+            }
+        }
+        eprintln!("roughness blocks differ by {:.2}%", 100.0 * err / total);
+        assert!(err < 0.05 * total, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err / total);
     }
 
     /// Bump: the GPU's finite-difference normals match the CPU's exact

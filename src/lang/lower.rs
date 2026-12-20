@@ -951,6 +951,10 @@ impl MaterialKey {
             k.push(KeyPart::Bits(3));
             tape(&mut k, f);
         }
+        if let Some(f) = &m.roughness_fn {
+            k.push(KeyPart::Bits(4));
+            tape(&mut k, f);
+        }
         MaterialKey(k)
     }
 }
@@ -1578,7 +1582,17 @@ impl Lowerer {
                     }
                 }
                 "metallic" => m.metallic = unit(it, as_num(it)?)?,
-                "roughness" => m.roughness = unit(it, as_num(it)?)?,
+                "roughness" => match &it.value {
+                    Value::Func(f) => {
+                        let f = trace::compile(f, it.span, Returns::Number, "a roughness function")?;
+                        match f.ops[f.outputs[0] as usize] {
+                            // doesn't depend on the point: a plain number
+                            crate::func::Op::Const(c) => m.roughness = c.clamp(0.0, 1.0),
+                            _ => m.roughness_fn = Some(f),
+                        }
+                    }
+                    _ => m.roughness = unit(it, as_num(it)?)?,
+                },
                 "transmission" => m.transmission = unit(it, as_num(it)?)?,
                 "ior" => {
                     let v = as_num(it)?;
