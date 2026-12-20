@@ -61,7 +61,7 @@ pub enum Op {
     Round(u32),
     Exp(u32),
     Ln(u32),
-    /// Gradient noise in [-1, 1] at (a, b, c).
+    /// Cycles' signed Perlin noise (about [-1, 1]) at (a, b, c).
     Noise(u32, u32, u32),
 }
 
@@ -533,6 +533,9 @@ fn sin_range(x: Interval) -> Interval {
 /// hashes to: the worst case is 3.75 (2 × the fade curve's steepest slope;
 /// see `noise_slope_bound_covers_every_lattice`), plus a margin.
 pub const NOISE_SLOPE: f64 = 4.0;
+/// A bound on |noise|: Perlin noise peaks a little past 1 (see
+/// `noise_bound_covers_every_lattice`).
+pub const NOISE_MAX: f64 = 1.1;
 
 impl Arith for Interval {
     fn konst(c: f64) -> Self {
@@ -704,63 +707,86 @@ impl Arith for Interval {
         let lo = DVec3::new(x.lo, y.lo, z.lo);
         let hi = DVec3::new(x.hi, y.hi, z.hi);
         if !(lo.is_finite() && hi.is_finite()) {
-            return Interval { lo: -1.0, hi: 1.0 };
+            return Interval { lo: -NOISE_MAX, hi: NOISE_MAX };
         }
         let r = 0.5 * (hi - lo).element_sum() * NOISE_SLOPE;
-        if r >= 1.0 {
-            return Interval { lo: -1.0, hi: 1.0 };
+        if r >= NOISE_MAX {
+            return Interval { lo: -NOISE_MAX, hi: NOISE_MAX };
         }
         let v = noise(0.5 * (lo + hi)).0;
-        Interval { lo: (v - r).max(-1.0), hi: (v + r).min(1.0) }
+        Interval { lo: (v - r).max(-NOISE_MAX), hi: (v + r).min(NOISE_MAX) }
     }
 }
 
 // ---------------------------------------------------------------- noise
 
-fn hash3(x: i64, y: i64, z: i64) -> u32 {
-    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (z as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-    h ^= h >> 31;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 29;
-    (h >> 32) as u32
+// Cycles' Perlin noise (`kernel/svm/noise.h`, BSD-3-Clause, adapted from
+// Open Shading Language; hash from `util/hash.h`, Bob Jenkins' lookup3), so
+// a function exported to Cycles' Noise Texture gives the same pattern.
+
+/// Bob Jenkins' `final` mix of three words, as Cycles' `hash_uint3`.
+fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
+    let init = 0xdeadbeef_u32.wrapping_add((3 << 2) + 13);
+    let (mut a, mut b, mut c) = (init.wrapping_add(kx), init.wrapping_add(ky), init.wrapping_add(kz));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(14));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(11));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(25));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(16));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(4));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(14));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(24));
+    c
 }
 
-/// The 12 cube-edge directions of improved Perlin noise.
+/// Perlin's 16 gradients (the 12 cube edges, four repeated), as `grad3`
+/// picks them: `±u ± v` for axes chosen by the hash.
 fn grad_dir(h: u32) -> DVec3 {
-    const G: [[f64; 3]; 12] = [
-        [1.0, 1.0, 0.0],
-        [-1.0, 1.0, 0.0],
-        [1.0, -1.0, 0.0],
-        [-1.0, -1.0, 0.0],
-        [1.0, 0.0, 1.0],
-        [-1.0, 0.0, 1.0],
-        [1.0, 0.0, -1.0],
-        [-1.0, 0.0, -1.0],
-        [0.0, 1.0, 1.0],
-        [0.0, -1.0, 1.0],
-        [0.0, 1.0, -1.0],
-        [0.0, -1.0, -1.0],
-    ];
-    DVec3::from_array(G[(h % 12) as usize])
+    let h = h & 15;
+    let axis = |i: usize| DVec3::AXES[i];
+    let u = if h < 8 { axis(0) } else { axis(1) };
+    let v = if h < 4 {
+        axis(1)
+    } else if h == 12 || h == 14 {
+        axis(0)
+    } else {
+        axis(2)
+    };
+    (if h & 1 != 0 { -u } else { u }) + (if h & 2 != 0 { -v } else { v })
 }
 
-/// Gradient noise (Perlin's improved noise with a hashed lattice) in
-/// [-1, 1], with its gradient. Smooth (C²), zero at lattice points.
+/// Cycles' `noise_scale3`: brings 3D Perlin noise to about [-1, 1].
+const NOISE_SCALE: f64 = 0.9820;
+
+/// Gradient noise in [-1, 1] with its gradient: Cycles' signed Perlin noise
+/// (`snoise_3d`, a Noise Texture with detail 0, unnormalized). Smooth (C²),
+/// zero at lattice points.
 pub fn noise(p: DVec3) -> (f64, DVec3) {
+    // Cycles repeats the noise every 100000 units for float precision
+    let correction = DVec3::select(p.abs().cmpge(DVec3::splat(1e6)), DVec3::splat(0.5), DVec3::ZERO);
+    let p = DVec3::new(p.x % 1e5, p.y % 1e5, p.z % 1e5) + correction;
     let cell = p.floor();
     let f = p - cell;
     let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     let dfade = |t: f64| 30.0 * t * t * (t * (t - 2.0) + 1.0);
     let s = DVec3::new(fade(f.x), fade(f.y), fade(f.z));
     let ds = DVec3::new(dfade(f.x), dfade(f.y), dfade(f.z));
-    let (ix, iy, iz) = (cell.x as i64, cell.y as i64, cell.z as i64);
+    let (ix, iy, iz) = (cell.x as i32, cell.y as i32, cell.z as i32);
     let mut v = 0.0;
     let mut g = DVec3::ZERO;
     for corner in 0..8 {
         let c = DVec3::new((corner & 1) as f64, ((corner >> 1) & 1) as f64, ((corner >> 2) & 1) as f64);
-        let dir = grad_dir(hash3(ix + c.x as i64, iy + c.y as i64, iz + c.z as i64));
+        let dir = grad_dir(hash3(
+            ix.wrapping_add(corner & 1) as u32,
+            iy.wrapping_add((corner >> 1) & 1) as u32,
+            iz.wrapping_add((corner >> 2) & 1) as u32,
+        ));
         let d = f - c;
         let dot = dir.dot(d);
         // weights: s for the far corner on an axis, 1 - s for the near one
@@ -778,10 +804,7 @@ pub fn noise(p: DVec3) -> (f64, DVec3) {
         v += weight * dot;
         g += dir * weight + DVec3::new(dw.x * w.y * w.z, w.x * dw.y * w.z, w.x * w.y * dw.z) * dot;
     }
-    if v.abs() > 1.0 {
-        return (v.clamp(-1.0, 1.0), DVec3::ZERO);
-    }
-    (v, g)
+    (v * NOISE_SCALE, g * NOISE_SCALE)
 }
 
 #[cfg(test)]
@@ -864,9 +887,9 @@ mod tests {
                             let d = f - c;
                             let w = |a: usize| if c[a] > 0.0 { fade(f[a]) } else { 1.0 - fade(f[a]) };
                             let dw = if c.x > 0.0 { dfade(f.x) } else { -dfade(f.x) };
-                            total += (0..12)
+                            total += (0..16)
                                 .map(|h| {
-                                    let g = grad_dir(h);
+                                    let g = grad_dir(h) * NOISE_SCALE;
                                     sign * w(1) * w(2) * (w(0) * g.x + dw * g.dot(d))
                                 })
                                 .fold(f64::NEG_INFINITY, f64::max);
@@ -880,6 +903,32 @@ mod tests {
         assert!(sup * 1.05 < NOISE_SLOPE, "{sup}");
     }
 
+    /// The largest |noise| over every possible hash outcome (each corner's
+    /// gradient picked to push the sum up), on a grid of cell positions.
+    #[test]
+    fn noise_bound_covers_every_lattice() {
+        let n = 64;
+        let mut sup: f64 = 0.0;
+        let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        for i in 0..=n {
+            for j in 0..=n {
+                for k in 0..=n {
+                    let f = DVec3::new(i as f64, j as f64, k as f64) / n as f64;
+                    let mut total = 0.0;
+                    for corner in 0..8 {
+                        let c = DVec3::new((corner & 1) as f64, ((corner >> 1) & 1) as f64, ((corner >> 2) & 1) as f64);
+                        let w = |a: usize| if c[a] > 0.0 { fade(f[a]) } else { 1.0 - fade(f[a]) };
+                        let best = (0..16).map(|h| grad_dir(h).dot(f - c)).fold(f64::NEG_INFINITY, f64::max);
+                        total += w(0) * w(1) * w(2) * best * NOISE_SCALE;
+                    }
+                    sup = sup.max(total);
+                }
+            }
+        }
+        eprintln!("noise bound over all lattices: {sup}");
+        assert!(sup * 1.01 < NOISE_MAX, "{sup}");
+    }
+
     #[test]
     fn noise_is_bounded_and_lipschitz() {
         let mut worst = DVec3::ZERO;
@@ -887,7 +936,7 @@ mod tests {
             let a = i as f64;
             let p = DVec3::new((a * 0.7548776662).fract() * 20.0 - 10.0, (a * 0.5698402910).fract() * 20.0 - 10.0, (a * 0.1234567).fract() * 20.0 - 10.0);
             let (v, g) = noise(p);
-            assert!((-1.0..=1.0).contains(&v));
+            assert!(v.abs() <= NOISE_MAX);
             worst = worst.max(g.abs());
         }
         assert!(worst.max_element() < NOISE_SLOPE, "measured slopes {worst}");

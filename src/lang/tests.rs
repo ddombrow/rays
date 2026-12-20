@@ -232,6 +232,24 @@ fn params_blocks_carry_values() {
 }
 
 #[test]
+fn bump_materials() {
+    let s = ok(r#"
+        fn grain(p) = 0.001 * noise(p * 50)
+        sphere { material { bump grain } }
+        sphere { material { bump grain  bump_strength 2 } }
+        sphere { material { bump grain  bump_strength 0 } }
+    "#);
+    let bumps: Vec<_> = s.materials.iter().filter_map(|m| m.bump.as_ref()).collect();
+    assert_eq!(bumps.len(), 2, "strength 0 is no bump");
+    let p = glam::DVec3::new(0.3, 0.1, -0.2);
+    let (g1, g2) = (bumps[0].grad(p).1, bumps[1].grad(p).1);
+    assert!(g1.length() > 0.0 && (g2 - 2.0 * g1).length() < 1e-12, "bump_strength scales the height");
+    fails("sphere { material { bump 0.5 } }", 1, 21, &["`bump` needs a function of the point", "bump grain"]);
+    fails("sphere { material { bump_strength 2 } }", 1, 21, &["has no `bump`"]);
+    fails("fn c(p) = <1, 0, 0>\nsphere { material { bump c } }", 2, 21, &["a bump function must return a number"]);
+}
+
+#[test]
 fn misplaced_blocks() {
     fails("radius 1", 1, 1, &["unexpected property `radius` at the top level"]);
     fails("material { }", 1, 1, &["a material on its own does nothing"]);

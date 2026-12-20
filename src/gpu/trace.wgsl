@@ -56,7 +56,7 @@ struct Material {
     params: vec4f,   // metallic, roughness, transmission, ior
     kind: u32,       // 0 solid, 1 checker, 2 function
     func: u32,
-    _p0: u32,
+    bump: u32,       // 1 + index of the bump function; 0 for none
     _p1: u32,
 }
 
@@ -277,6 +277,31 @@ fn base_color(m: Material, p: vec3f) -> vec3f {
     }
 }
 
+/// Gradient of a bump height function, by central differences (the CPU
+/// differentiates exactly). The step grows with the coordinates, since f32
+/// points far from the origin are coarser.
+fn bump_grad(k: u32, p: vec3f) -> vec3f {
+    let e = 2e-5 * max(1.0, max(abs(p.x), max(abs(p.y), abs(p.z))));
+    let dx = color_fn(k, p + vec3f(e, 0.0, 0.0)).x - color_fn(k, p - vec3f(e, 0.0, 0.0)).x;
+    let dy = color_fn(k, p + vec3f(0.0, e, 0.0)).x - color_fn(k, p - vec3f(0.0, e, 0.0)).x;
+    let dz = color_fn(k, p + vec3f(0.0, 0.0, e)).x - color_fn(k, p - vec3f(0.0, 0.0, e)).x;
+    return vec3f(dx, dy, dz) / (2.0 * e);
+}
+
+/// As `bsdf::bump_normal`.
+fn bump_normal(n: vec3f, g: vec3f, wo: vec3f) -> vec3f {
+    if !finite3(g) {
+        return n;
+    }
+    let ns = normalize(n - (g - n * dot(g, n)));
+    let min_cos = 0.05;
+    let c = dot(ns, wo);
+    if c >= min_cos {
+        return ns;
+    }
+    return normalize(ns + wo * (min_cos - c));
+}
+
 fn see_through(m: Material) -> bool {
     let metallic = m.params.x;
     return m.params.y < 0.1 && ((1.0 - metallic) * m.params.z >= 0.5 || metallic >= 0.5);
@@ -286,6 +311,7 @@ fn see_through(m: Material) -> bool {
 
 struct Bsdf {
     n: vec3f,
+    ng: vec3f,
     albedo: vec3f,
     metallic: f32,
     alpha: f32,
@@ -349,12 +375,17 @@ fn reflect_about(v: vec3f, n: vec3f) -> vec3f {
 
 /// `n` is the shading normal on the viewer's side; `front` says whether the
 /// viewer is outside the solid.
-fn make_bsdf(m: Material, p: vec3f, n: vec3f, front: bool, wo: vec3f) -> Bsdf {
+fn make_bsdf(m: Material, p: vec3f, n_in: vec3f, ng: vec3f, front: bool, wo: vec3f) -> Bsdf {
     var b: Bsdf;
     let metallic = m.params.x;
     let roughness = m.params.y;
     let transmission = m.params.z;
+    var n = n_in;
+    if m.bump != 0u {
+        n = bump_normal(n, bump_grad(m.bump - 1u, p), wo);
+    }
     b.n = n;
+    b.ng = ng;
     b.albedo = base_color(m, p);
     b.metallic = metallic;
     b.alpha = max(roughness * roughness, 1e-4);
@@ -379,7 +410,7 @@ fn bsdf_eval(b: Bsdf, wo: vec3f, wi: vec3f) -> Eval {
     e.pdf = 0.0;
     let n_v = dot(b.n, wo);
     let n_l = dot(b.n, wi);
-    if n_l <= 0.0 || n_v <= 0.0 {
+    if n_l <= 0.0 || n_v <= 0.0 || dot(b.ng, wi) <= 0.0 {
         return e;
     }
     let p_opaque = 1.0 - b.p_trans;
@@ -419,13 +450,18 @@ fn sample_dielectric(b: Bsdf, wo: vec3f) -> BsdfSample {
     let a2 = b.alpha * b.alpha;
     var wi: vec3f;
     var tint = vec3f(1.0);
-    if rnd() < fr {
+    let reflected = rnd() < fr;
+    if reflected {
         wi = reflect_about(wo, h);
     } else {
         let sin2_t = (1.0 - cos_i * cos_i) / (b.eta * b.eta);
         let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
         wi = -wo / b.eta + (cos_i / b.eta - cos_t) * h;
         tint = b.albedo;
+    }
+    // reflections stay outside the real surface, refractions go in
+    if (dot(b.ng, wi) > 0.0) != reflected {
+        return s;
     }
     var weight = tint;
     if b.alpha >= DELTA_ALPHA {
@@ -455,7 +491,7 @@ fn bsdf_sample(b: Bsdf, wo: vec3f) -> BsdfSample {
         let h = sample_ggx(b.n, max(b.alpha, 1e-6), rnd2());
         wi = reflect_about(wo, h);
         if spec_is_delta(b) {
-            if dot(b.n, wi) <= 0.0 {
+            if dot(b.n, wi) <= 0.0 || dot(b.ng, wi) <= 0.0 {
                 return s;
             }
             let fr = schlick(mix(vec3f(0.04), b.albedo, b.metallic), max(dot(wo, b.n), 0.0));
@@ -760,7 +796,7 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
         // Patterns (checker cells) change right at surfaces such as y = 0,
         // where f32 hit points fall on either side: look just outside.
         let pattern_p = hit.p + hit.ng * (4e-6 * hit.scale + 2e-5);
-        let b = make_bsdf(mat, pattern_p, n, front, wo);
+        let b = make_bsdf(mat, pattern_p, n, ng, front, wo);
         if !has_aux {
             if see_through(mat) && depth < 4u {
                 aux_tint *= b.albedo;
@@ -771,7 +807,7 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
                     albedo = min(mat.emission.xyz, vec3f(1.0));
                 }
                 aux_albedo = aux_tint * albedo;
-                aux_normal = n;
+                aux_normal = b.n;
             }
         }
 

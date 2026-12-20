@@ -909,6 +909,19 @@ impl MaterialKey {
         let mut k = Vec::with_capacity(16);
         // `+ 0.0` turns -0.0 into 0.0, which `==` treats as equal
         let num = |k: &mut Vec<KeyPart>, x: f64| k.push(KeyPart::Bits((x + 0.0).to_bits()));
+        let tape = |k: &mut Vec<KeyPart>, func: &crate::func::Func| {
+            k.push(KeyPart::Bits(func.ops.len() as u64));
+            for op in &func.ops {
+                k.push(KeyPart::Op(discriminant(op)));
+                match op {
+                    crate::func::Op::Const(c) => num(k, *c),
+                    crate::func::Op::Powi(_, n) => k.push(KeyPart::Bits(*n as u64)),
+                    _ => {}
+                }
+                k.extend(op.args().iter().map(|&a| KeyPart::Bits(a as u64)));
+            }
+            k.extend(func.outputs.iter().map(|&o| KeyPart::Bits(o as u64)));
+        };
         let vec = |k: &mut Vec<KeyPart>, v: DVec3| {
             for x in v.to_array() {
                 num(k, x);
@@ -927,22 +940,17 @@ impl MaterialKey {
             }
             ColorSource::Function { func } => {
                 k.push(KeyPart::Bits(2));
-                for op in &func.ops {
-                    k.push(KeyPart::Op(discriminant(op)));
-                    match op {
-                        crate::func::Op::Const(c) => num(&mut k, *c),
-                        crate::func::Op::Powi(_, n) => k.push(KeyPart::Bits(*n as u64)),
-                        _ => {}
-                    }
-                    k.extend(op.args().iter().map(|&a| KeyPart::Bits(a as u64)));
-                }
-                k.extend(func.outputs.iter().map(|&o| KeyPart::Bits(o as u64)));
+                tape(&mut k, func);
             }
         }
         for x in [m.metallic, m.roughness, m.transmission, m.ior] {
             num(&mut k, x);
         }
         vec(&mut k, m.emission);
+        if let Some(f) = &m.bump {
+            k.push(KeyPart::Bits(3));
+            tape(&mut k, f);
+        }
         MaterialKey(k)
     }
 }
@@ -1537,10 +1545,15 @@ impl Lowerer {
     }
 
     fn material(&mut self, b: &Block) -> Result<usize, Error> {
-        check_keys(b, &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength"], false)?;
+        check_keys(
+            b,
+            &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength", "bump", "bump_strength"],
+            false,
+        )?;
         let mut m = Material::default();
         let mut emission = DVec3::ZERO;
         let mut strength = 1.0;
+        let mut bump_strength = None;
         for it in &b.items {
             match it.key.as_str() {
                 "color" => {
@@ -1576,10 +1589,37 @@ impl Lowerer {
                 }
                 "emission" => emission = as_color(it)?,
                 "emission_strength" => strength = as_num(it)?.max(0.0),
+                "bump" => {
+                    m.bump = match &it.value {
+                        Value::Func(f) => Some(trace::compile(f, it.span, Returns::Number, "a bump function")?),
+                        v => {
+                            return Err(Error::new(it.span, format!("`bump` needs a function of the point, got a {}", v.type_name()))
+                                .hint("give it the name of a height function in meters, e.g. `fn grain(p) = 0.0005 * noise(p * 400)` then `bump grain`"))
+                        }
+                    }
+                }
+                "bump_strength" => bump_strength = Some((it.span, as_num(it)?)),
                 _ => unreachable!(),
             }
         }
         m.emission = emission * strength;
+        match (&mut m.bump, bump_strength) {
+            (Some(f), Some((_, s))) => {
+                if s == 0.0 {
+                    m.bump = None;
+                } else if s != 1.0 {
+                    let out = f.outputs[0];
+                    f.ops.push(crate::func::Op::Const(s));
+                    f.ops.push(crate::func::Op::Mul(out, f.ops.len() as u32 - 1));
+                    f.outputs = vec![f.ops.len() as u32 - 1];
+                }
+            }
+            (None, Some((span, _))) => {
+                return Err(Error::new(span, "`bump_strength` scales a bump, but this material has no `bump`")
+                    .hint("add `bump f` with a height function of the point, e.g. `bump grain`"))
+            }
+            _ => {}
+        }
         Ok(self.intern(m))
     }
 

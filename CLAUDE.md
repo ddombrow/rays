@@ -11,6 +11,8 @@ the result and iterate.
   `prelude.ray` defines the material presets.
 - `src/func.rs` — runtime functions: a tape of ops over (x, y, z), evaluated
   as `f64`, `Dual` (gradients → normals) and `Interval` (sound bounds).
+  `noise` is a port of Cycles' Perlin (`kernel/svm/noise.h`, BSD-3), so
+  exports match; every op must map to Cycles/MaterialX nodes.
   `src/lang/trace.rs` builds tapes by calling an ordinary `fn` with a
   symbolic point (`Value::Sym*`), Zig-comptime style: anything not
   depending on the point folds to constants. A new op needs all three
@@ -53,10 +55,13 @@ the result and iterate.
   for placements; light bodies get their own instance mask so shadow rays
   skip them). `trace.wgsl` ports `render::radiance`, `bsdf`, `lights` and
   `sky` to f32: **change them together**. `funcgen.rs` compiles color
-  functions (tapes) to WGSL, noise included (64-bit hash in u32 pairs).
+  functions (tapes) to WGSL, noise included.
   f32 pitfalls met so far: GPU `cos` near 0 (precompute 1 − cos in f64 on
   the host), hit points on either side of y = 0 (checker cells: evaluate
   patterns just outside), offsets that must grow with coordinate size.
+  Bump (`Material::bump`, a height function): the CPU tilts the normal by
+  the tape's exact `Dual` gradient (`bsdf::bump_normal`); the GPU uses
+  central differences of the same compiled function (`bump_grad`).
   No adaptive sampling yet. `gpu::tests` compares against the CPU and
   skips itself without a GPU.
 - `src/usd.rs` — `rays export`: USD via the pure-Rust `openusd` crate,
@@ -67,10 +72,17 @@ the result and iterate.
   `material.cpp`): area-light intensity = surface radiance, point = W/sr,
   sun `normalize`d; materials carry a `UsdPreviewSurface` and a native
   `cycles:surface` graph. Light bodies are skipped (UsdLux lights draw
-  themselves). Function colors → `displayColor` primvars. Checked against
+  themselves). Checked against
   Cycles' standalone binary (`~/code/cycles`), which needs
-  `scripts/cycles-usd-instancing.patch` to expand instances; it can't read
-  per-instance primvars, so instanced patterned colors get a mean fallback.
+  `scripts/cycles-usd-instancing.patch` to expand instances.
+  Function colors and bump become native Cycles node graphs (`cycles_func`:
+  one `cycles_math` per op, Geometry position, `noise` → Noise Texture;
+  colors get the clamp + sRGB→linear appended as ops by `linear_color`),
+  so Cycles computes exactly what rays does. Hydra names node inputs by
+  socket identifiers (`math_type`, `use_normalize`, `fac`, `r`), not UI
+  names; UsdLux keeps its own (`inputs:normalize`). The `UsdPreviewSurface`
+  still shows patterned colors as `displayColor` primvars (a mean per
+  instance), for readers other than Cycles.
 - `src/cycles_xml.rs` — `rays export -o scene.xml`: Cycles' standalone XML
   format (`~/code/cycles/src/app/cycles_xml.cpp` is the spec). Native
   Cycles units, so rays' lights carry over unchanged. The format has no
@@ -129,6 +141,10 @@ lighting and materials before calling a scene done.
 
 - Meters, right-handed, +Y up. Colors in the language are sRGB; the IR
   stores linear. Light units follow Cycles.
+- Every language feature (materials above all) must be expressible in
+  USD + MaterialX, so Cycles via Hydra stays a first-class renderer: don't
+  add what the exporter would have to bake or approximate. Until HdCycles
+  reads MaterialX, a native Cycles graph on `cycles:surface` carries it.
 - Error messages must point at the source location and, where possible,
   suggest the fix ("did you mean ..."); they are the main feedback channel
   for AI authors.
@@ -161,7 +177,7 @@ lighting and materials before calling a scene done.
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`). Next for isosurfaces: speed (mean-value / derivative intervals), patterns for roughness and other properties.
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`). Next for materials (chosen by studying IRTC entries): every property as a function, layered/mixed materials, cell patterns (per-brick hash, Worley), then height fields, images and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
 3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
    content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
@@ -173,7 +189,8 @@ lighting and materials before calling a scene done.
    Next for the GPU: exact analytic primitives in the shader alongside
    hardware triangles, adaptive sampling.
    ✅ USD and Cycles XML export (`rays export`), rendered by Cycles (also from the studio).
-   Next: function colors as OSL instead of baked vertex colors.
+   Function colors and bump export as Cycles node graphs (exact, noise included).
+   Next: the same graphs as MaterialX, for Hydra delegates other than Cycles.
    Then a Cycles-grade BSDF.
 
 Later: height fields from greyscale images (`height_field`, and images

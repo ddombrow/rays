@@ -12,7 +12,8 @@
 //!   `treatAsPoint` sphere; sun: `normalize`d, so `intensity` = irradiance).
 //!   Light bodies are left out: UsdLux lights draw themselves;
 //! - materials → a `UsdPreviewSurface` for every USD reader, plus a native
-//!   Cycles graph on the `cycles:surface` output (exact checkers, glass),
+//!   Cycles graph on the `cycles:surface` output (exact checkers, glass,
+//!   bump functions as math nodes feeding a Bump node),
 //!   which HdCycles prefers. Checker and function colors also go on the
 //!   meshes as `displayColor` primvars (per face / per vertex);
 //! - a gradient sky is baked to a lat-long `.hdr` next to the output and
@@ -33,6 +34,7 @@ use openusd::gf;
 use openusd::sdf::{self, ChildrenKey, FieldKey, LayerOffset, ListOp, Reference, SpecType, Specifier, Variability};
 use openusd::vt::{self, Value};
 
+use crate::func::{Func, Op};
 use crate::mesh::{mesh_scene, Detail, MeshPart};
 use crate::scene::{ColorSource, Light, Material, Node, Scene, Shape, Sky};
 
@@ -144,10 +146,7 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
         }
     }
     if proto_color {
-        notes.push("patterned colors on instanced meshes are one color per placement (its mean)".into());
-    }
-    if scene.materials.iter().any(|m| matches!(m.color, ColorSource::Function { .. })) {
-        notes.push("color functions are baked to vertex colors".into());
+        notes.push("USD previews show patterned colors on instanced meshes as one color per placement (Cycles computes them)".into());
     }
     for (i, m) in scene.materials.iter().enumerate() {
         let fallback = mean.get(&i).map(|(sum, n)| *sum / *n).unwrap_or(DVec3::splat(0.5));
@@ -317,13 +316,15 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
             l.attr(&ck, "outputs:color", "color3f", Value::None);
             l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{ck}.outputs:color"));
         }
-        ColorSource::Function { .. } => {
-            let at = format!("{path}/CyclesDisplayColor");
-            shader(l, &at, "cycles_attribute");
-            l.attr(&at, "inputs:attribute", "string", Value::String("displayColor".into()));
-            l.attr(&at, "inputs:missing", "color3f", Value::Vec3f(v3f(fallback)));
-            l.attr(&at, "outputs:color", "color3f", Value::None);
-            l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{at}.outputs:color"));
+        ColorSource::Function { func } => {
+            let rgb = cycles_func(l, &format!("{path}/CyclesColor"), &linear_color(func));
+            let cc = format!("{path}/CyclesCombineColor");
+            shader(l, &cc, "cycles_combine_color");
+            for (name, c) in ["r", "g", "b"].iter().zip(rgb) {
+                input(l, &cc, &format!("inputs:{name}"), c);
+            }
+            l.attr(&cc, "outputs:color", "color3f", Value::None);
+            l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{cc}.outputs:color"));
         }
     }
     l.attr(&bsdf, "inputs:metallic", "float", Value::Float(m.metallic as f32));
@@ -334,8 +335,175 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
         l.attr(&bsdf, "inputs:emission_color", "color3f", Value::Vec3f(v3f(m.emission)));
         l.attr(&bsdf, "inputs:emission_strength", "float", Value::Float(1.0));
     }
+    if let Some(f) = &m.bump
+        && let h @ In::Link(_) = cycles_func(l, &format!("{path}/CyclesBump"), f).remove(0)
+    {
+        // Distance 1: the height is in scene units, as rays reads it
+        let bump = format!("{path}/CyclesBumpNormal");
+        shader(l, &bump, "cycles_bump");
+        l.attr(&bump, "inputs:distance", "float", Value::Float(1.0));
+        l.attr(&bump, "inputs:strength", "float", Value::Float(1.0));
+        input(l, &bump, "inputs:height", h);
+        l.attr(&bump, "outputs:normal", "normal3f", Value::None);
+        l.connect(&bsdf, "inputs:normal", "normal3f", &format!("{bump}.outputs:normal"));
+    }
     l.attr(&bsdf, "outputs:bsdf", "token", Value::None);
     l.connect(path, "outputs:cycles:surface", "token", &format!("{bsdf}.outputs:bsdf"));
+}
+
+/// A float input of a Cycles node: a value or a connection.
+#[derive(Clone)]
+enum In {
+    Value(f64),
+    Link(String),
+}
+
+fn input(l: &mut Layer, node: &str, name: &str, v: In) {
+    match v {
+        In::Value(c) => {
+            l.attr(node, name, "float", Value::Float(c as f32));
+        }
+        In::Link(src) => l.connect(node, name, "float", &src),
+    }
+}
+
+/// A runtime function as a graph of native Cycles nodes (math, Geometry
+/// position, Noise Texture: `func::noise` is Cycles' own Perlin), under
+/// prims named `{prefix}_{i}`; one input per output of the function. Cycles
+/// evaluates it in the shader, as rays does (and re-evaluates it at offset
+/// points for its Bump node).
+fn cycles_func(l: &mut Layer, prefix: &str, f: &Func) -> Vec<In> {
+    let mut regs: Vec<In> = Vec::with_capacity(f.ops.len());
+    let mut xyz: Option<String> = None;
+    let mut n = 0;
+    for op in &f.ops {
+        use Op::*;
+        let r = |i: u32| regs[i as usize].clone();
+        let v = match *op {
+            Const(c) => In::Value(c),
+            X | Y | Z => {
+                let sep = xyz.get_or_insert_with(|| {
+                    let geo = node(l, prefix, &mut n, "cycles_geometry");
+                    l.attr(&geo, "outputs:position", "point3f", Value::None);
+                    let sep = node(l, prefix, &mut n, "cycles_separate_xyz");
+                    l.connect(&sep, "inputs:vector", "point3f", &format!("{geo}.outputs:position"));
+                    for c in ["x", "y", "z"] {
+                        l.attr(&sep, &format!("outputs:{c}"), "float", Value::None);
+                    }
+                    sep
+                });
+                let c = match op { X => "x", Y => "y", _ => "z" };
+                In::Link(format!("{sep}.outputs:{c}"))
+            }
+            Add(a, b) => math(l, prefix, &mut n, "add", &[r(a), r(b)]),
+            Sub(a, b) => math(l, prefix, &mut n, "subtract", &[r(a), r(b)]),
+            Mul(a, b) => math(l, prefix, &mut n, "multiply", &[r(a), r(b)]),
+            Div(a, b) => math(l, prefix, &mut n, "divide", &[r(a), r(b)]),
+            // rays' remainder is Euclidean: floored for positive divisors
+            Rem(a, b) => math(l, prefix, &mut n, "floored_modulo", &[r(a), r(b)]),
+            Pow(a, b) => math(l, prefix, &mut n, "power", &[r(a), r(b)]),
+            Powi(a, k) => math(l, prefix, &mut n, "power", &[r(a), In::Value(k as f64)]),
+            Atan2(a, b) => math(l, prefix, &mut n, "arctan2", &[r(a), r(b)]),
+            Min(a, b) => math(l, prefix, &mut n, "minimum", &[r(a), r(b)]),
+            Max(a, b) => math(l, prefix, &mut n, "maximum", &[r(a), r(b)]),
+            Lt(a, b) => math(l, prefix, &mut n, "less_than", &[r(a), r(b)]),
+            Le(a, b) => {
+                let gt = math(l, prefix, &mut n, "greater_than", &[r(a), r(b)]);
+                math(l, prefix, &mut n, "subtract", &[In::Value(1.0), gt])
+            }
+            Eq(a, b) => math(l, prefix, &mut n, "compare", &[r(a), r(b), In::Value(0.0)]),
+            Select(c, a, b) => {
+                let p = node(l, prefix, &mut n, "cycles_mix_float");
+                l.attr(&p, "inputs:use_clamp", "bool", Value::Bool(false));
+                let nz = math(l, prefix, &mut n, "compare", &[r(c), In::Value(0.0), In::Value(0.0)]);
+                input(l, &p, "inputs:fac", nz);
+                input(l, &p, "inputs:a", r(a));
+                input(l, &p, "inputs:b", r(b));
+                l.attr(&p, "outputs:result", "float", Value::None);
+                In::Link(format!("{p}.outputs:result"))
+            }
+            Neg(a) => math(l, prefix, &mut n, "multiply", &[r(a), In::Value(-1.0)]),
+            Sin(a) => math(l, prefix, &mut n, "sine", &[r(a)]),
+            Cos(a) => math(l, prefix, &mut n, "cosine", &[r(a)]),
+            Tan(a) => math(l, prefix, &mut n, "tangent", &[r(a)]),
+            Asin(a) => math(l, prefix, &mut n, "arcsine", &[r(a)]),
+            Acos(a) => math(l, prefix, &mut n, "arccosine", &[r(a)]),
+            Atan(a) => math(l, prefix, &mut n, "arctangent", &[r(a)]),
+            Sqrt(a) => math(l, prefix, &mut n, "sqrt", &[r(a)]),
+            Abs(a) => math(l, prefix, &mut n, "absolute", &[r(a)]),
+            Floor(a) => math(l, prefix, &mut n, "floor", &[r(a)]),
+            Ceil(a) => math(l, prefix, &mut n, "ceil", &[r(a)]),
+            Round(a) => math(l, prefix, &mut n, "round", &[r(a)]),
+            Exp(a) => math(l, prefix, &mut n, "exponent", &[r(a)]),
+            Ln(a) => math(l, prefix, &mut n, "logarithm", &[r(a), In::Value(std::f64::consts::E)]),
+            Noise(a, b, c) => {
+                let v = node(l, prefix, &mut n, "cycles_combine_xyz");
+                input(l, &v, "inputs:x", r(a));
+                input(l, &v, "inputs:y", r(b));
+                input(l, &v, "inputs:z", r(c));
+                l.attr(&v, "outputs:vector", "vector3f", Value::None);
+                // one octave of signed Perlin noise, like rays' `noise`
+                let p = node(l, prefix, &mut n, "cycles_noise_texture");
+                l.connect(&p, "inputs:vector", "vector3f", &format!("{v}.outputs:vector"));
+                l.attr(&p, "inputs:detail", "float", Value::Float(0.0));
+                l.attr(&p, "inputs:use_normalize", "bool", Value::Bool(false));
+                l.attr(&p, "outputs:fac", "float", Value::None);
+                In::Link(format!("{p}.outputs:fac"))
+            }
+        };
+        regs.push(v);
+    }
+    f.outputs.iter().map(|&o| regs[o as usize].clone()).collect()
+}
+
+/// `f`'s color outputs as `ColorSource::at` reads them: clamped to [0, 1]
+/// (non-finite → 0) and taken from sRGB to linear, appended as ops.
+fn linear_color(f: &Func) -> Func {
+    use Op::*;
+    let mut ops = f.ops.clone();
+    let push = |ops: &mut Vec<Op>, op: Op| {
+        ops.push(op);
+        (ops.len() - 1) as u32
+    };
+    let outputs = f
+        .outputs
+        .iter()
+        .map(|&c| {
+            let zero = push(&mut ops, Const(0.0));
+            let one = push(&mut ops, Const(1.0));
+            let lo = push(&mut ops, Max(c, zero));
+            let c = push(&mut ops, Min(lo, one));
+            let knee = push(&mut ops, Const(0.04045));
+            let low = push(&mut ops, Le(c, knee));
+            let k = push(&mut ops, Const(12.92));
+            let lin = push(&mut ops, Div(c, k));
+            let a = push(&mut ops, Const(0.055));
+            let ca = push(&mut ops, Add(c, a));
+            let d = push(&mut ops, Const(1.055));
+            let q = push(&mut ops, Div(ca, d));
+            let g = push(&mut ops, Const(2.4));
+            let pw = push(&mut ops, Pow(q, g));
+            push(&mut ops, Select(low, lin, pw))
+        })
+        .collect();
+    Func { ops, outputs }
+}
+
+fn node(l: &mut Layer, prefix: &str, n: &mut usize, id: &str) -> String {
+    *n += 1;
+    let p = format!("{prefix}_{n}");
+    shader(l, &p, id);
+    p
+}
+
+fn math(l: &mut Layer, prefix: &str, n: &mut usize, ty: &str, args: &[In]) -> In {
+    let p = node(l, prefix, n, "cycles_math");
+    l.attr(&p, "inputs:math_type", "token", Value::Token(ty.into()));
+    for (k, a) in args.iter().enumerate() {
+        input(l, &p, &format!("inputs:value{}", k + 1), a.clone());
+    }
+    l.attr(&p, "outputs:value", "float", Value::None);
+    In::Link(format!("{p}.outputs:value"))
 }
 
 fn shader(l: &mut Layer, path: &str, id: &str) {
@@ -635,6 +803,8 @@ mod tests {
             "def Camera \"Camera\"",
             "def SphereLight \"light_0\"",
             "def DistantLight \"light_1\"",
+            // UsdLux's name; Cycles' own nodes say `use_normalize`
+            "bool inputs:normalize = 1",
             "def Mesh \"part_0\"",
             "uniform token subdivisionScheme = \"none\"",
             "rel material:binding = </World/Looks/mat_",
@@ -649,6 +819,20 @@ mod tests {
         // and the stage reads back
         let data = openusd::usda::parser::Parser::new(&text).parse().unwrap();
         assert!(data.len() > 10);
+    }
+
+    #[test]
+    fn bump_becomes_cycles_math_nodes() {
+        let text = export_text(
+            "camera { position <0,1,-3>  look_at <0,0,0> }
+            fn ripples(p) = 0.004 * sin(p.x * 30) + 0.001 * noise(p * 12)
+            plane { material { bump ripples } }",
+        );
+        for want in ["cycles_bump", "cycles_geometry", "cycles_noise_texture", "\"sine\"", "inputs:math_type"] {
+            assert!(text.contains(want), "no {want} in the layer");
+        }
+        assert!(text.contains("inputs:normal.connect"));
+        openusd::usda::parser::Parser::new(&text).parse().unwrap();
     }
 
     #[test]

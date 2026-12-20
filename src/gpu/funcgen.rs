@@ -4,7 +4,7 @@
 //!
 //! The helpers below match the `f64` implementations in `func.rs`
 //! (Euclidean remainder, round half away from zero, `powf` on negative
-//! bases, the hashed-lattice noise with 64-bit hashing emulated in u32s).
+//! bases, and Cycles' Perlin noise).
 
 use std::fmt::Write;
 
@@ -114,63 +114,36 @@ fn f_powi(a: f32, n: i32) -> f32 {
     return select(r, 1.0 / r, n < 0);
 }
 
-// 64-bit integers as (lo, hi) for the noise hash.
-fn mul32(a: u32, b: u32) -> vec2u {
-    let al = a & 0xffffu;
-    let ah = a >> 16u;
-    let bl = b & 0xffffu;
-    let bh = b >> 16u;
-    let ll = al * bl;
-    let lh = al * bh;
-    let hl = ah * bl;
-    let hh = ah * bh;
-    let mid = (ll >> 16u) + (lh & 0xffffu) + (hl & 0xffffu);
-    let lo = (ll & 0xffffu) | (mid << 16u);
-    let hi = hh + (lh >> 16u) + (hl >> 16u) + (mid >> 16u);
-    return vec2u(lo, hi);
+// Cycles' Perlin noise, as `func::noise` (Jenkins hash, `grad3`, 0.982).
+fn rot(x: u32, k: u32) -> u32 {
+    return (x << k) | (x >> (32u - k));
 }
 
-fn mul64(a: vec2u, b: vec2u) -> vec2u {
-    let p = mul32(a.x, b.x);
-    return vec2u(p.x, p.y + a.x * b.y + a.y * b.x);
+fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
+    let init = 0xdeadbeefu + 25u;
+    var a = init + kx;
+    var b = init + ky;
+    var c = init + kz;
+    c ^= b; c -= rot(b, 14u);
+    a ^= c; a -= rot(c, 11u);
+    b ^= a; b -= rot(a, 25u);
+    c ^= b; c -= rot(b, 16u);
+    a ^= c; a -= rot(c, 4u);
+    b ^= a; b -= rot(a, 14u);
+    c ^= b; c -= rot(b, 24u);
+    return c;
 }
 
-fn shr64(a: vec2u, s: u32) -> vec2u {
-    return vec2u((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+fn grad_dot(hash: u32, d: vec3f) -> f32 {
+    let h = hash & 15u;
+    let u = select(d.y, d.x, h < 8u);
+    let v = select(select(d.z, d.x, h == 12u || h == 14u), d.y, h < 4u);
+    return select(u, -u, (h & 1u) != 0u) + select(v, -v, (h & 2u) != 0u);
 }
 
-fn i64_of(x: i32) -> vec2u {
-    return vec2u(bitcast<u32>(x), select(0u, 0xffffffffu, x < 0));
-}
-
-fn hash3(x: i32, y: i32, z: i32) -> u32 {
-    var h = mul64(i64_of(x), vec2u(0x7F4A7C15u, 0x9E3779B9u))
-        ^ mul64(i64_of(y), vec2u(0x27D4EB4Fu, 0xC2B2AE3Du))
-        ^ mul64(i64_of(z), vec2u(0x9E3779F9u, 0x165667B1u));
-    h = h ^ shr64(h, 31u);
-    h = mul64(h, vec2u(0x1CE4E5B9u, 0xBF58476Du));
-    h = h ^ shr64(h, 29u);
-    return h.y;
-}
-
-fn grad_dir(h: u32) -> vec3f {
-    switch h % 12u {
-        case 0u: { return vec3f(1.0, 1.0, 0.0); }
-        case 1u: { return vec3f(-1.0, 1.0, 0.0); }
-        case 2u: { return vec3f(1.0, -1.0, 0.0); }
-        case 3u: { return vec3f(-1.0, -1.0, 0.0); }
-        case 4u: { return vec3f(1.0, 0.0, 1.0); }
-        case 5u: { return vec3f(-1.0, 0.0, 1.0); }
-        case 6u: { return vec3f(1.0, 0.0, -1.0); }
-        case 7u: { return vec3f(-1.0, 0.0, -1.0); }
-        case 8u: { return vec3f(0.0, 1.0, 1.0); }
-        case 9u: { return vec3f(0.0, -1.0, 1.0); }
-        case 10u: { return vec3f(0.0, 1.0, -1.0); }
-        default: { return vec3f(0.0, -1.0, -1.0); }
-    }
-}
-
-fn f_noise(p: vec3f) -> f32 {
+fn f_noise(p_in: vec3f) -> f32 {
+    let correction = select(vec3f(0.0), vec3f(0.5), abs(p_in) >= vec3f(1e6));
+    let p = p_in % vec3f(1e5) + correction;
     let cell = floor(p);
     let f = p - cell;
     let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
@@ -178,12 +151,11 @@ fn f_noise(p: vec3f) -> f32 {
     var v = 0.0;
     for (var corner = 0u; corner < 8u; corner++) {
         let c = vec3u(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
-        let dir = grad_dir(hash3(ic.x + i32(c.x), ic.y + i32(c.y), ic.z + i32(c.z)));
-        let cf = vec3f(c);
+        let k = bitcast<vec3u>(ic + vec3i(c));
         let w = select(vec3f(1.0) - s, s, c > vec3u(0u));
-        v += w.x * w.y * w.z * dot(dir, f - cf);
+        v += w.x * w.y * w.z * grad_dot(hash3(k.x, k.y, k.z), f - vec3f(c));
     }
-    return clamp(v, -1.0, 1.0);
+    return 0.982 * v;
 }
 "#;
 

@@ -13,6 +13,9 @@ use crate::scene::Material;
 pub struct Bsdf {
     /// Shading normal, on the same side as `wo`.
     n: DVec3,
+    /// The surface's own normal, on the same side as `wo`: light can't
+    /// reflect through it, however a bump tilts `n`.
+    ng: DVec3,
     albedo: DVec3,
     metallic: f64,
     alpha: f64,
@@ -38,6 +41,23 @@ const DELTA_ALPHA: f64 = 1e-3;
 
 pub fn base_color(m: &Material, p: DVec3) -> DVec3 {
     m.color.at(p)
+}
+
+/// Tilt normal `n` by the gradient `g` of a height field (bump mapping):
+/// the surface is pushed out along `n` by the height, so its normal leans
+/// away from where the height grows. The result is kept facing `wo`.
+pub fn bump_normal(n: DVec3, g: DVec3, wo: DVec3) -> DVec3 {
+    if !g.is_finite() {
+        return n;
+    }
+    let ns = (n - (g - n * g.dot(n))).normalize();
+    // Too steep a bump would face away from the viewer: lean it back.
+    let min_cos = 0.05;
+    let c = ns.dot(wo);
+    if c >= min_cos {
+        return ns;
+    }
+    (ns + wo * (min_cos - c)).normalize()
 }
 
 fn schlick(f0: DVec3, cos: f64) -> DVec3 {
@@ -85,7 +105,11 @@ impl Bsdf {
     /// `ng` is the solid's outward normal; `wo` the direction to the viewer.
     pub fn new(m: &Material, p: DVec3, ng: DVec3, wo: DVec3) -> Bsdf {
         let front = ng.dot(wo) >= 0.0;
-        let n = if front { ng } else { -ng };
+        let ng = if front { ng } else { -ng };
+        let n = match &m.bump {
+            Some(f) => bump_normal(ng, f.grad(p).1, wo),
+            None => ng,
+        };
         let albedo = base_color(m, p);
         let alpha = (m.roughness * m.roughness).max(1e-4);
         let p_trans = (1.0 - m.metallic) * m.transmission;
@@ -96,6 +120,7 @@ impl Bsdf {
         let p_spec = if w_spec + w_diff > 0.0 { w_spec / (w_spec + w_diff) } else { 1.0 };
         Bsdf {
             n,
+            ng,
             albedo,
             metallic: m.metallic,
             alpha,
@@ -123,7 +148,7 @@ impl Bsdf {
     pub fn eval(&self, wo: DVec3, wi: DVec3) -> (DVec3, f64) {
         let n_v = self.n.dot(wo);
         let n_l = self.n.dot(wi);
-        if n_l <= 0.0 || n_v <= 0.0 {
+        if n_l <= 0.0 || n_v <= 0.0 || self.ng.dot(wi) <= 0.0 {
             return (DVec3::ZERO, 0.0);
         }
         let p_opaque = 1.0 - self.p_trans;
@@ -165,7 +190,7 @@ impl Bsdf {
             let wi = reflect(wo, h);
             if self.spec_is_delta() {
                 let n_l = self.n.dot(wi);
-                if n_l <= 0.0 {
+                if n_l <= 0.0 || self.ng.dot(wi) <= 0.0 {
                     return None;
                 }
                 let fr = schlick(DVec3::splat(0.04).lerp(self.albedo, self.metallic), wo.dot(self.n).max(0.0));
@@ -192,13 +217,18 @@ impl Bsdf {
         }
         let fr = fresnel_dielectric(cos_i, self.eta);
         let a2 = self.alpha * self.alpha;
-        let (wi, tint) = if rng.f() < fr {
+        let reflected = rng.f() < fr;
+        let (wi, tint) = if reflected {
             (reflect(wo, h), DVec3::ONE)
         } else {
             let sin2_t = (1.0 - cos_i * cos_i) / (self.eta * self.eta);
             let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
             (-wo / self.eta + (cos_i / self.eta - cos_t) * h, self.albedo)
         };
+        // reflections stay outside the real surface, refractions go in
+        if (self.ng.dot(wi) > 0.0) != reflected {
+            return None;
+        }
         let mut weight = tint;
         if self.alpha >= DELTA_ALPHA {
             // microfacet shadowing for the sampled direction
@@ -206,5 +236,26 @@ impl Bsdf {
             weight *= ggx_g1(n_l.max(1e-6), a2);
         }
         Some(Sample { wi: wi.normalize(), weight, pdf: 0.0, delta: true })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bump_normals_lean_downhill_and_face_the_viewer() {
+        let n = DVec3::Y;
+        let wo = DVec3::new(0.0, 1.0, 1.0).normalize();
+        assert_eq!(bump_normal(n, DVec3::ZERO, wo), n);
+        // height grows toward +x: the surface faces -x a little
+        let b = bump_normal(n, DVec3::new(0.5, 0.0, 0.0), wo);
+        assert!(b.x < 0.0 && b.y > 0.0 && (b.length() - 1.0).abs() < 1e-12);
+        // the gradient's part along the normal doesn't count
+        assert!((bump_normal(n, DVec3::new(0.5, 7.0, 0.0), wo) - b).length() < 1e-12);
+        // a cliff facing away from the viewer is leaned back toward it
+        let steep = bump_normal(n, DVec3::new(0.0, 0.0, 100.0), wo);
+        assert!(steep.dot(wo) > 0.04);
+        assert_eq!(bump_normal(n, DVec3::NAN, wo), n);
     }
 }

@@ -40,6 +40,9 @@ difference {
   shapes (gyroids, noisy rocks, twisted bars) and procedural colors (marble,
   wood), with `noise` and `fbm` built in. Isosurfaces are traced with
   interval arithmetic, so there is no `max_gradient` to tune.
+- **Bump:** `bump f` in a material takes a height function in meters and
+  tilts the shading normal by its exact gradient: mortar joints, stone
+  grain, ripples and bark without extra geometry. See `examples/bump.ray`.
 - **Scattering and generators, Gilles Tran style:** compile-time
   `trace(shape, from, dir)` finds where a ray lands, to drop snow, grass or
   rocks onto any shape, and `set` carries state through loops for random
@@ -97,6 +100,8 @@ difference {
 
 ![Runtime functions: a gyroid ball, a noise rock and a twisted bar on marble](docs/images/functions.png)
 
+![Brick paving, a rippled pond, sandstone and bark, all relief from bump functions](docs/images/bump.png)
+
 ![Snow dropped onto rocks and a log with trace](docs/images/snow.png)
 
 ![Random-walk pipes after Gilles Tran's MadPipe](docs/images/pipes.png)
@@ -137,7 +142,9 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 ## Roadmap
 
 1. ✅ Language, scene IR, exact primitives and ray-CSG, path tracer, CLI
-2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions)
+2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions),
+   bump from functions; next, every material property as a function,
+   layered materials and cell patterns
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS

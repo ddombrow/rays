@@ -179,6 +179,10 @@ pub struct Material {
     pub ior: f64,
     /// Emitted radiance (linear color × strength).
     pub emission: DVec3,
+    /// Bump: a height in meters (world space, along the normal) whose
+    /// gradient tilts the shading normal; `bump_strength` is folded in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bump: Option<Func>,
 }
 
 impl Default for Material {
@@ -190,6 +194,7 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             emission: DVec3::ZERO,
+            bump: None,
         }
     }
 }

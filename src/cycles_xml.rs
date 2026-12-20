@@ -109,6 +109,9 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
     if scene.materials.iter().any(|m| matches!(m.color, ColorSource::Function { .. })) {
         notes.push("color functions are baked to vertex colors".into());
     }
+    if scene.materials.iter().any(|m| m.bump.is_some()) {
+        notes.push("bump functions aren't exported yet: those surfaces are smooth".into());
+    }
     if parts.iter().any(|p| p.instances.len() > 1) {
         notes.push(format!("Cycles XML has no instancing: {written} meshes written out in full"));
     }

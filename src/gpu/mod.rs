@@ -72,7 +72,9 @@ struct GpuMaterial {
     params: [f32; 4],
     kind: u32,
     func: u32,
-    _pad: [u32; 2],
+    /// 1 + index of the bump function, or 0 for none.
+    bump: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -115,7 +117,8 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
         params: [m.metallic as f32, m.roughness as f32, m.transmission as f32, m.ior as f32],
         kind: 0,
         func: 0,
-        _pad: [0; 2],
+        bump: 0,
+        _pad: 0,
     };
     match &m.color {
         ColorSource::Solid { color } => g.a = v4(*color, 1.0),
@@ -129,6 +132,10 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
             g.func = funcs.len() as u32;
             funcs.push(func);
         }
+    }
+    if let Some(f) = &m.bump {
+        funcs.push(f);
+        g.bump = funcs.len() as u32;
     }
     g
 }
@@ -587,5 +594,47 @@ mod tests {
         for k in 0..3 {
             assert!((mg[k] / mc[k] - 1.0).abs() < 0.03, "GPU {mg:?} vs CPU {mc:?}");
         }
+    }
+
+    /// Bump: the GPU's finite-difference normals match the CPU's exact
+    /// ones, compared through the denoiser's normal guide.
+    #[test]
+    fn bump_matches_the_cpu() {
+        let src = r#"
+            settings { width 64 height 48 samples 256 }
+            camera { position <0, 2, -1.5>  look_at <0, 0, 0.5>  fov 50 }
+            sun { elevation 50  strength 3 }
+            fn ridges(p) = 0.004 * sin(p.x * 30) + 0.002 * noise(p * 12)
+            plane { material { roughness 0.7  bump ridges } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let (mut sum, mut tilt, mut n) = (0.0, 0.0, 0);
+        let mut tilted = 0;
+        for (ng, nc) in g.normal.iter().zip(&c.normal) {
+            if nc.length() < 0.5 {
+                continue; // sky
+            }
+            if nc.x.abs() > 0.02 {
+                tilted += 1;
+            }
+            sum += (*ng - *nc).length();
+            tilt += nc.x.abs();
+            n += 1;
+        }
+        let (err, tilt) = (sum / n as f64, tilt / n as f64);
+        eprintln!("mean difference {err}, mean tilt {tilt}, tilted {tilted} of {n}");
+        assert!(tilted * 2 > n, "the bump should tilt most normals, tilted {tilted} of {n}");
+        assert!(err < 0.1 * tilt, "GPU and CPU bumped normals differ by {err} on average (tilt {tilt})");
     }
 }

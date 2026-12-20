@@ -132,8 +132,8 @@ is a property whose value starts with parentheses.
 | `rand(seed)`, `rand(seed, salt)` | deterministic pseudo-random number in [0, 1) |
 | `len(list)` | |
 | `checker(a, b, size)` | checker pattern for a material `color` |
-| `noise(p)` | smooth gradient noise of a point, in [-1, 1] (0 on whole-number points) |
-| `fbm(p, octaves)` | fractal noise: `octaves` (1–12) layers of `noise`, each twice as fine and half as strong, in [-1, 1] |
+| `noise(p)` | smooth gradient noise of a point, about [-1, 1] (0 on whole-number points). It is Cycles' Perlin noise (its Noise Texture with detail 0, not normalized), so exported scenes render the same pattern |
+| `fbm(p, octaves)` | fractal noise: `octaves` (1–12) layers of `noise`, each twice as fine and half as strong, about [-1, 1] |
 | `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
 | `step(edge, x)` | 0 if `x < edge`, else 1 |
 | `trace(shape, from, dir)` | where a ray first hits a shape (see below) |
@@ -590,6 +590,8 @@ material gold { roughness 0.4 }            // a preset, modified
 | `ior` | 1.5 | index of refraction for transmission (water 1.33, diamond 2.42) |
 | `emission` | black | glow color |
 | `emission_strength` | 1 | glow brightness (try 2–20) |
+| `bump` | none | a height function of the point, in meters: fine relief without geometry (below) |
+| `bump_strength` | 1 | multiplies the bump's height (0 turns it off) |
 
 Presets: `white matte plastic rubber chrome mirror steel silver gold
 copper brass glass water diamond`.
@@ -607,6 +609,40 @@ fn tiles(p) = select((floor(p.x) + floor(p.z)) % 2 == 0, #eeeeee, #333333)
 
 plane { material { color marble  roughness 0.2 } }
 ```
+
+### Bump
+
+`bump` gives a surface fine relief (grain, mortar joints, ripples, bark)
+without changing its shape. Give it a function of the point that returns a
+**height in meters**, measured out along the surface: the renderer tilts the
+shading normal by how that height changes (its gradient), so light and
+shadow pick out the relief. Like colors, it is in world space.
+
+```
+fn grain(p) = 0.0005 * fbm(p * 300, 4)                 // sand, plaster: half a millimeter
+fn ripples(p) = 0.002 * sin(length(<p.x, 0, p.z>) * 40)   // rings on water
+let bw = 0.2   let bh = 0.1                             // bricks 20 × 10 cm
+fn row(p) = floor(p.z / bh)
+fn u(p) = p.x / bw + 0.5 * (row(p) % 2)
+fn joint(p) = min(min(u(p) - floor(u(p)), 1 - u(p) + floor(u(p))) * bw, (p.z / bh - row(p)) * bh, (1 - p.z / bh + row(p)) * bh)
+fn bricks(p) = 0.006 * smoothstep(0, 0.012, joint(p)) + 0.0008 * fbm(p * 50, 4)
+
+plane { material { color #a5634a  roughness 0.8  bump bricks } }
+sphere { center <0, 1, 0>  material water { bump ripples } }
+```
+
+What matters is the slope, not the height itself: a bump `0.001` high over
+`0.01` across is a steep 1-in-10. Start small (millimeters) and raise
+`bump_strength` until the relief reads. A function written for a color (0
+to 1, or -1 to 1) works too, with `bump_strength` turning it into meters,
+e.g. `bump marble  bump_strength 0.002`.
+
+Bump only changes shading: silhouettes stay smooth and nothing casts a real
+shadow, so it suits relief smaller than what the camera sees edge-on. For
+bigger relief, model it (`isosurface`, `mesh`). The USD export gives Cycles
+bump functions (and color functions) as graphs of its own math and noise
+nodes, so Cycles computes the same relief. `rays view`, USD's preview
+surface and the Cycles XML export ignore bump.
 
 ## Tips for good images
 
