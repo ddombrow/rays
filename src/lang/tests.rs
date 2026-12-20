@@ -272,6 +272,55 @@ fn roughness_functions() {
     fails("sphere { material { roughness 2 } }", 1, 21, &["between 0 and 1"]);
 }
 
+#[test]
+fn metallic_transmission_and_emission_functions() {
+    let s = ok(r#"
+        fn rust(p) = smoothstep(0.2, 0.5, noise(p * 3))
+        fn frosted(p) = step(0, p.y)
+        fn windows(p) = mix(#000000, #ffcc66, step(0.5, (p.x * 4) % 1))
+        fn plain(p) = #ff0000
+        sphere { material { metallic rust  transmission frosted  emission windows  emission_strength 5 } }
+        sphere { material { emission plain  emission_strength 2 } }
+    "#);
+    let m = s.materials.iter().find(|m| m.metallic_fn.is_some()).unwrap();
+    assert!(m.transmission_fn.is_some() && m.emission_fn.is_some());
+    assert_eq!(m.emission, glam::DVec3::splat(5.0), "with a function, `emission` holds the strength");
+    let lit = m.emission_at(glam::DVec3::new(0.2, 0.0, 0.0));
+    let dark = m.emission_at(glam::DVec3::new(0.1, 0.0, 0.0));
+    assert!(dark == glam::DVec3::ZERO && (lit.x - 5.0).abs() < 1e-9, "{lit} {dark}");
+    assert_eq!(m.transmission_at(glam::DVec3::new(0.0, 1.0, 0.0)), 1.0);
+    assert_eq!(m.transmission_at(glam::DVec3::new(0.0, -1.0, 0.0)), 0.0);
+    assert!(m.may_transmit());
+    // a function that doesn't depend on the point is a plain color
+    let red = s.materials.iter().find(|m| m.emission.x > 1.0 && m.emission_fn.is_none()).unwrap();
+    assert_eq!(red.emission, glam::DVec3::new(2.0, 0.0, 0.0));
+    fails("fn c(p) = <1, 0, 0>\nsphere { material { metallic c } }", 2, 21, &["a metallic function must return a number"]);
+}
+
+#[test]
+fn layered_materials() {
+    let s = ok(r#"
+        let paint = material { color #2f5d8c  roughness 0.35 }
+        let rust = material { color #7a3a18  roughness 0.9 }
+        fn peel(p) = step(0, p.y)
+        sphere { material { base paint  top rust  amount peel } }
+        sphere { material { base paint  top rust  amount 1 } }
+        sphere { material { base paint  top rust } }
+        sphere { material { base gold  top material { base paint  top rust  amount 0.25 }  amount peel } }
+    "#);
+    let layered: Vec<_> = s.materials.iter().filter_map(|m| m.layer.as_ref()).collect();
+    assert_eq!(layered.len(), 4, "amount 1 is just the top; the default amount is 0.5; one nested");
+    assert!(layered.iter().any(|l| l.amount_fn.is_none() && l.amount == 0.5));
+    let i = s.materials.iter().position(|m| m.layer.as_ref().is_some_and(|l| l.amount_fn.is_some())).unwrap();
+    let paint_color = |m: &Material| m.color.at(glam::DVec3::ZERO);
+    let base = s.shading_material(i, glam::DVec3::new(0.0, -1.0, 0.0), 0.3);
+    let top = s.shading_material(i, glam::DVec3::new(0.0, 1.0, 0.0), 0.3);
+    assert!(paint_color(base).z > paint_color(base).x && paint_color(top).x > paint_color(top).z, "below y = 0 paint, above rust");
+    fails("sphere { material { base gold  color #ff0000 } }", 1, 32, &["can't also set `color`", "inside the `base` or `top`"]);
+    fails("sphere { material { base gold } }", 1, 10, &["has no `top`"]);
+    fails("sphere { material { base gold  top 3 } }", 1, 32, &["`top` needs a material"]);
+}
+
 fn rays_noise(p: glam::DVec3) -> f64 {
     crate::func::noise(p).0
 }

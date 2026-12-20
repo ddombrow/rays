@@ -76,6 +76,11 @@ struct GpuMaterial {
     bump: u32,
     /// 1 + index of the roughness function, or 0 for none.
     rough: u32,
+    /// The same for metallic, transmission and the emission color.
+    metal: u32,
+    trans: u32,
+    emit: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -120,7 +125,23 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
         func: 0,
         bump: 0,
         rough: 0,
+        metal: 0,
+        trans: 0,
+        emit: 0,
+        _pad: 0,
     };
+    if let Some(l) = &m.layer {
+        // see `shading_material` in trace.wgsl
+        g.kind = 3;
+        g.a = [l.amount as f32, 0.0, 0.0, 0.0];
+        g.bump = l.base as u32;
+        g.rough = l.top as u32;
+        if let Some(f) = &l.amount_fn {
+            funcs.push(f);
+            g.func = funcs.len() as u32;
+        }
+        return g;
+    }
     match &m.color {
         ColorSource::Solid { color } => g.a = v4(*color, 1.0),
         ColorSource::Checker { a, b, size } => {
@@ -138,9 +159,16 @@ fn material<'s>(m: &'s crate::scene::Material, funcs: &mut Vec<&'s crate::func::
         funcs.push(f);
         g.bump = funcs.len() as u32;
     }
-    if let Some(f) = &m.roughness_fn {
-        funcs.push(f);
-        g.rough = funcs.len() as u32;
+    for (slot, f) in [
+        (&mut g.rough, &m.roughness_fn),
+        (&mut g.metal, &m.metallic_fn),
+        (&mut g.trans, &m.transmission_fn),
+        (&mut g.emit, &m.emission_fn),
+    ] {
+        if let Some(f) = f {
+            funcs.push(f);
+            *slot = funcs.len() as u32;
+        }
     }
     g
 }
@@ -626,6 +654,80 @@ mod tests {
         let mut cpu_scene = scene.clone();
         cpu_scene.settings.noise_threshold = 0.0;
         let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let err = block_error(&g, &c);
+        eprintln!("roughness blocks differ by {:.2}%", 100.0 * err);
+        assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
+    }
+
+    /// Metallic, transmission and emission from functions: stripes of
+    /// metal and dielectric, a half-clear sphere and a patterned glow.
+    #[test]
+    fn property_functions_match_the_cpu() {
+        let src = r#"
+            settings { width 96 height 64 samples 256  denoise false }
+            camera { position <0, 1.5, 3>  look_at <0, 0.3, 0>  fov 50 }
+            sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+            sun { elevation 35  azimuth -30  strength 3 }
+            fn stripes(p) = step(0, sin(p.x * 6 + 2 * noise(p * 3)))
+            fn half(p) = step(0.4, p.y)
+            fn glow(p) = mix(#000000, #ffaa44, step(0.5, (p.z * 3) % 1))
+            plane { material { color #c0a080  metallic stripes  roughness 0.3 } }
+            sphere { center <-0.6, 0.4, 0>  radius 0.4  material { transmission half  roughness 0 } }
+            box { min <0.3, 0, -0.6>  max <0.9, 0.6, 0.4>  material { color #222222  emission glow  emission_strength 3 } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let err = block_error(&g, &c);
+        eprintln!("property blocks differ by {:.2}%", 100.0 * err);
+        assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
+    }
+
+    /// Layered materials, one nested and one with a fixed amount.
+    #[test]
+    fn layered_materials_match_the_cpu() {
+        let src = r#"
+            settings { width 96 height 64 samples 256  denoise false }
+            camera { position <0, 1.4, -3.4>  look_at <0, 0.5, 0>  fov 45 }
+            sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+            sun { elevation 35  azimuth -40  strength 3.5 }
+            plane { material { color #777066  roughness 0.9 } }
+            let paint = material { color #2f5d8c  roughness 0.35 }
+            let rust = material { color #7a3a18  roughness 0.9 }
+            fn peel(p) = smoothstep(0.05, 0.12, fbm(p * 3, 5) + 0.25 - p.y * 0.4)
+            box { min <-1.4, 0, -0.4>  max <-0.4, 1, 0.4>  material { base paint  top rust  amount peel } }
+            fn on_top(p) = smoothstep(0.55, 0.75, p.y)
+            sphere { center <0.3, 0.5, 0>  radius 0.5  material { base material { base white  top gold  amount 0.5 }  top rubber  amount on_top } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let err = block_error(&g, &c);
+        eprintln!("layered blocks differ by {:.2}%", 100.0 * err);
+        assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
+    }
+
+    /// Mean absolute difference of 8×8-pixel block means, relative to the
+    /// CPU image's total.
+    fn block_error(g: &Image, c: &Image) -> f64 {
         let block = |img: &Image, bx: usize, by: usize| {
             let mut sum = DVec3::ZERO;
             for y in by * 8..by * 8 + 8 {
@@ -636,15 +738,14 @@ mod tests {
             sum / 64.0
         };
         let (mut err, mut total) = (0.0, 0.0);
-        for by in 0..8 {
-            for bx in 0..12 {
-                let (a, b) = (block(&g, bx, by), block(&c, bx, by));
+        for by in 0..c.height as usize / 8 {
+            for bx in 0..c.width as usize / 8 {
+                let (a, b) = (block(g, bx, by), block(c, bx, by));
                 err += (a - b).abs().element_sum();
                 total += b.element_sum();
             }
         }
-        eprintln!("roughness blocks differ by {:.2}%", 100.0 * err / total);
-        assert!(err < 0.05 * total, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err / total);
+        err / total
     }
 
     /// Bump: the GPU's finite-difference normals match the CPU's exact

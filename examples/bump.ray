@@ -2,7 +2,9 @@
 // Mortar joints, the grain of stone, rings on water and the ridges of
 // bark are all `bump` functions; the shapes themselves stay simple.
 // A low sun rakes across the surfaces so the relief shows. Around the
-// pond the paving is wet: a roughness function makes it glossy.
+// pond the paving is wet: a roughness function makes it glossy. A steel
+// planter rusts: one function drives its color, metallic and roughness;
+// chipped paint over it and moss on the stone are layered materials.
 
 settings { width 1280  height 720  samples 128 }
 
@@ -54,15 +56,21 @@ difference {
 fn grain(p) = 0.0004 * fbm(p * 400, 3) + 0.0015 * fbm(p * 25, 4)
 fn sandstone(p) = mix(#cdb892, #a88d6a, 0.5 + 0.3 * sin(p.y * 7 + 2 * fbm(p * 1.5, 4)) + 0.2 * fbm(p * 6, 3)) * (0.92 + 0.08 * fbm(p * 60, 3))
 
-// the pond's rim
+// the pond's rim, with moss creeping over it from the water's edge:
+// a layered material, moss over stone
+let stone = material { color sandstone  roughness 0.85  bump grain }
+fn moss_color(p) = mix(#1f2e14, #4d5a22, 0.5 + 0.5 * fbm(p * 40, 3))
+fn moss_tufts(p) = 0.0015 * fbm(p * 90, 3)
+let moss = material { color moss_color  roughness 1  bump moss_tufts }
+fn from_water(p) = length(<p.x - pond.x, 0, p.z - pond.z>) - pond_r
+fn mossy(p) = smoothstep(0.07, 0.0, from_water(p) + 0.14 * fbm(p * 8, 4))
 difference {
   cylinder { from pond  to pond + <0, 0.08, 0>  radius pond_r + 0.18 }
   cylinder { from pond + <0, -0.1, 0>  to pond + <0, 0.2, 0>  radius pond_r - 0.02 }
-  material { color sandstone  roughness 0.85  bump grain }
+  material { base stone  top moss  amount mossy }
 }
 
 // a bench: one block on two
-let stone = material { color sandstone  roughness 0.85  bump grain }
 box { min <2.6, 0, 3.2>  max <2.95, 0.4, 3.6>  material stone }
 box { min <2.6, 0, 4.8>  max <2.95, 0.4, 5.2>  material stone }
 box { min <2.45, 0.4, 3.05>  max <3.1, 0.52, 5.35>  material stone }
@@ -84,6 +92,30 @@ fn around(p) = atan2(p.x - trunk.x, p.z - trunk.z)
 fn bark(p) = 0.012 * abs(noise(<around(p) * 5, p.y * 1.2, 0.5>)) + 0.002 * fbm(p * 40, 3)
 fn bark_color(p) = mix(#2e251d, #7a6c5a, smoothstep(0, 0.012, bark(p)))
 cone { from trunk  to trunk + <0, 4.5, 0>  radius 0.26  top_radius 0.17  material { color bark_color  roughness 0.9  bump bark } }
+
+// ---------------------------------------------------------------- steel
+// a steel planter, rusting from the bottom up and where water runs down:
+// one `rust` function drives color, metallic, roughness and bump
+fn streaks(p) = 0.5 * fbm(<p.x * 14, p.y * 1.5, p.z * 14>, 3)
+fn rust(p) = smoothstep(0.15, 0.85, 1.1 - p.y * 2.6 + streaks(p) + 0.3 * fbm(p * 6, 4))
+fn steel(p) = mix(#8d9096, mix(#73351a, #3f1d0e, 0.5 + 0.5 * fbm(p * 30, 3)), rust(p))
+fn bare(p) = 1 - rust(p)
+fn scale_rough(p) = mix(0.28, 0.95, rust(p))
+fn flakes(p) = 0.0006 * rust(p) * fbm(p * 120, 3)
+let corten = material { color steel  metallic bare  roughness scale_rough  bump flakes }
+// it was painted once: the paint is a layer over the steel, chipped away
+// along the bottom and in flakes
+let paint = material { color #3d5c46  roughness 0.4 }
+fn painted(p) = smoothstep(0.08, 0.14, 0.5 * fbm(p * 9, 5) + p.y * 1.2 - 0.1)
+difference {
+  box { min <-1.45, 0, 1.15>  max <-0.65, 0.45, 1.95> }
+  box { min <-1.41, 0.05, 1.19>  max <-0.69, 0.5, 1.91> }
+  material { base corten  top paint  amount painted }
+}
+// damp soil
+fn soil(p) = mix(#2b1f16, #4a3727, 0.5 + 0.5 * fbm(p * 20, 3))
+fn clods(p) = 0.004 * fbm(p * 25, 4)
+box { min <-1.41, 0.05, 1.19>  max <-0.69, 0.4, 1.91>  material { color soil  roughness 0.95  bump clods } }
 
 // a far wall closes the view
 box { min <-8, 0, 9>  max <8, 2.6, 9.4>  material { color sandstone  roughness 0.85  bump grain } }

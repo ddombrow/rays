@@ -62,15 +62,15 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
     }
     x.push_str("</state>\n");
 
-    for (i, m) in scene.materials.iter().enumerate() {
-        material(&mut x, &format!("mat_{i}"), m);
+    for i in 0..scene.materials.len() {
+        material(&mut x, &format!("mat_{i}"), scene.preview_material(i));
     }
 
     let mut bodies = 0;
     let mut written = 0usize;
     for part in &parts {
         let placements: Vec<DMat4> = if part.instances.is_empty() { vec![DMat4::IDENTITY] } else { part.instances.clone() };
-        let mat = &scene.materials[part.material];
+        let mat = scene.preview_material(part.material);
         let colors = match &mat.color {
             c @ ColorSource::Function { .. } => Some(c),
             _ => None,
@@ -112,8 +112,11 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
     if scene.materials.iter().any(|m| m.bump.is_some()) {
         notes.push("bump functions aren't exported yet: those surfaces are smooth".into());
     }
-    if scene.materials.iter().any(|m| m.roughness_fn.is_some()) {
-        notes.push("roughness functions aren't exported: those surfaces use the material's plain `roughness`".into());
+    if scene.materials.iter().any(|m| m.layer.is_some()) {
+        notes.push("layered materials aren't exported: those surfaces show one of their layers".into());
+    }
+    if scene.materials.iter().any(|m| m.roughness_fn.is_some() || m.metallic_fn.is_some() || m.transmission_fn.is_some() || m.emission_fn.is_some()) {
+        notes.push("material properties given as functions aren't exported: those surfaces use the plain values".into());
     }
     if parts.iter().any(|p| p.instances.len() > 1) {
         notes.push(format!("Cycles XML has no instancing: {written} meshes written out in full"));

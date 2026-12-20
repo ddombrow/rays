@@ -54,10 +54,14 @@ struct Material {
     b: vec4f,        // checker's second color
     emission: vec4f,
     params: vec4f,   // metallic, roughness, transmission, ior
-    kind: u32,       // 0 solid, 1 checker, 2 function
+    kind: u32,       // 0 solid, 1 checker, 2 function, 3 layered (see shading_material)
     func: u32,
     bump: u32,       // 1 + index of the bump function; 0 for none
     rough: u32,      // 1 + index of the roughness function; 0 for none
+    metal: u32,      // the same for metallic,
+    trans: u32,      // transmission
+    emit: u32,       // and the emission color (times emission.xyz)
+    _p2: u32,
 }
 
 struct Light {
@@ -254,6 +258,44 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
     return select(hi, lo, c <= vec3f(0.04045));
 }
 
+// A function's number clamped to [0, 1], NaN → 0 (Cycles' saturatef), or
+// `plain` when there is no function (`k` = 0).
+fn unit_fn(k: u32, plain: f32, p: vec3f) -> f32 {
+    if k == 0u {
+        return plain;
+    }
+    let r = color_fn(k - 1u, p).x;
+    return select(0.0, clamp(r, 0.0, 1.0), r == r);
+}
+
+// A color function's linear color, as `scene::function_color`.
+fn fn_color(k: u32, p: vec3f) -> vec3f {
+    var c = color_fn(k, p);
+    if !finite3(c) {
+        c = vec3f(0.0);
+    }
+    return srgb_to_linear(clamp(c, vec3f(0.0), vec3f(1.0)));
+}
+
+fn emission_at(m: Material, p: vec3f) -> vec3f {
+    if m.emit == 0u {
+        return m.emission.xyz;
+    }
+    return m.emission.xyz * fn_color(m.emit - 1u, p);
+}
+
+// A layered material (kind 3: a.x amount, func = 1 + amount function,
+// `bump` = base index, `rough` = top index) picks its top with probability
+// `amount`, recursively, as `Scene::shading_material` does.
+fn shading_material(i: u32, p: vec3f) -> Material {
+    var m = materials[i];
+    for (var depth = 0u; depth < 16u && m.kind == 3u; depth++) {
+        let amount = unit_fn(m.func, m.a.x, p);
+        m = materials[select(m.bump, m.rough, rnd() < amount)];
+    }
+    return m;
+}
+
 fn base_color(m: Material, p: vec3f) -> vec3f {
     switch m.kind {
         case 1u: {
@@ -265,11 +307,7 @@ fn base_color(m: Material, p: vec3f) -> vec3f {
             return m.b.xyz;
         }
         case 2u: {
-            var c = color_fn(m.func, p);
-            if !finite3(c) {
-                c = vec3f(0.0);
-            }
-            return srgb_to_linear(clamp(c, vec3f(0.0), vec3f(1.0)));
+            return fn_color(m.func, p);
         }
         default: {
             return m.a.xyz;
@@ -302,10 +340,10 @@ fn bump_normal(n: vec3f, g: vec3f, wo: vec3f) -> vec3f {
     return normalize(ns + wo * (min_cos - c));
 }
 
-// `alpha`: the BSDF's at the hit (roughness < 0.1 ⇔ alpha < 0.01).
-fn see_through(m: Material, alpha: f32) -> bool {
-    let metallic = m.params.x;
-    return alpha < 0.01 && ((1.0 - metallic) * m.params.z >= 0.5 || metallic >= 0.5);
+// Mirrors and clear glass: the denoiser guides describe what they show
+// (roughness < 0.1 ⇔ alpha < 0.01).
+fn see_through(b: Bsdf) -> bool {
+    return b.alpha < 0.01 && ((1.0 - b.metallic) * b.transmission >= 0.5 || b.metallic >= 0.5);
 }
 
 // ---------------------------------------------------------------- bsdf
@@ -378,14 +416,9 @@ fn reflect_about(v: vec3f, n: vec3f) -> vec3f {
 /// viewer is outside the solid.
 fn make_bsdf(m: Material, p: vec3f, n_in: vec3f, ng: vec3f, front: bool, wo: vec3f) -> Bsdf {
     var b: Bsdf;
-    let metallic = m.params.x;
-    var roughness = m.params.y;
-    if m.rough != 0u {
-        // NaN → 0, as Cycles' saturatef (and the CPU) do
-        let r = color_fn(m.rough - 1u, p).x;
-        roughness = select(0.0, clamp(r, 0.0, 1.0), r == r);
-    }
-    let transmission = m.params.z;
+    let metallic = unit_fn(m.metal, m.params.x, p);
+    let roughness = unit_fn(m.rough, m.params.y, p);
+    let transmission = unit_fn(m.trans, m.params.z, p);
     var n = n_in;
     if m.bump != 0u {
         n = bump_normal(n, bump_grad(m.bump - 1u, p), wo);
@@ -770,7 +803,10 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
             break;
         }
 
-        let mat = materials[hit.material];
+        // Patterns (checker cells) change right at surfaces such as y = 0,
+        // where f32 hit points fall on either side: look just outside.
+        let pattern_p = hit.p + hit.ng * (4e-6 * hit.scale + 2e-5);
+        let mat = shading_material(hit.material, pattern_p);
 
         if hit.light != NO_LIGHT {
             if !has_aux {
@@ -785,8 +821,9 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
             }
             break;
         }
-        if any(mat.emission.xyz != vec3f(0.0)) {
-            l += clamp_indirect(beta * mat.emission.xyz, depth);
+        let emission = emission_at(mat, pattern_p);
+        if any(emission != vec3f(0.0)) {
+            l += clamp_indirect(beta * emission, depth);
         }
         if depth == u.bounces {
             break;
@@ -799,18 +836,15 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
         if dot(n, wo) <= 0.0 {
             n = ng; // the interpolated normal faces away: fall back to the facet
         }
-        // Patterns (checker cells) change right at surfaces such as y = 0,
-        // where f32 hit points fall on either side: look just outside.
-        let pattern_p = hit.p + hit.ng * (4e-6 * hit.scale + 2e-5);
         let b = make_bsdf(mat, pattern_p, n, ng, front, wo);
         if !has_aux {
-            if see_through(mat, b.alpha) && depth < 4u {
+            if see_through(b) && depth < 4u {
                 aux_tint *= b.albedo;
             } else {
                 has_aux = true;
                 var albedo = b.albedo;
-                if any(mat.emission.xyz != vec3f(0.0)) {
-                    albedo = min(mat.emission.xyz, vec3f(1.0));
+                if any(emission != vec3f(0.0)) {
+                    albedo = min(emission, vec3f(1.0));
                 }
                 aux_albedo = aux_tint * albedo;
                 aux_normal = b.n;

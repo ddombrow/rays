@@ -55,7 +55,7 @@ fn build(context: &Context, scene: &Scene) -> Built {
             normals: Some(part.normals.iter().map(|n| vec3(n[0], n[1], n[2])).collect()),
             ..Default::default()
         };
-        let m = &scene.materials[part.material];
+        let m = scene.preview_material(part.material);
         let mut instance_colors = None;
         let base = match &m.color {
             ColorSource::Solid { color } => *color,

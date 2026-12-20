@@ -9,6 +9,7 @@ use glam::{DMat4, DQuat, DVec3};
 use super::error::{suggest, Error, Span};
 use super::eval::{Block, Item, Value};
 use super::trace::{self, Returns};
+use crate::func::{Func, Op};
 use crate::scene::*;
 
 const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "patch", "union", "intersection", "difference"];
@@ -951,12 +952,40 @@ impl MaterialKey {
             k.push(KeyPart::Bits(3));
             tape(&mut k, f);
         }
-        if let Some(f) = &m.roughness_fn {
-            k.push(KeyPart::Bits(4));
-            tape(&mut k, f);
+        for (tag, f) in [(4, &m.roughness_fn), (5, &m.metallic_fn), (6, &m.transmission_fn), (7, &m.emission_fn)] {
+            if let Some(f) = f {
+                k.push(KeyPart::Bits(tag));
+                tape(&mut k, f);
+            }
+        }
+        if let Some(l) = &m.layer {
+            k.extend([KeyPart::Bits(8), KeyPart::Bits(l.base as u64), KeyPart::Bits(l.top as u64)]);
+            num(&mut k, l.amount);
+            if let Some(f) = &l.amount_fn {
+                tape(&mut k, f);
+            }
         }
         MaterialKey(k)
     }
+}
+
+/// A material property in [0, 1]: a number, or a function of the point
+/// (clamped per point when rendered; `plain` keeps its default, for
+/// previews). A function that doesn't depend on the point becomes a plain
+/// number.
+fn unit_or_fn(it: &Item, what: &str, plain: &mut f64, func: &mut Option<Func>) -> Result<(), Error> {
+    *func = None;
+    match &it.value {
+        Value::Func(f) => {
+            let f = trace::compile(f, it.span, Returns::Number, what)?;
+            match f.ops[f.outputs[0] as usize] {
+                Op::Const(c) => *plain = c.clamp(0.0, 1.0),
+                _ => *func = Some(f),
+            }
+        }
+        _ => *plain = unit(it, as_num(it)?)?,
+    }
+    Ok(())
 }
 
 pub fn lower(root: &Block) -> Result<Scene, Error> {
@@ -1297,6 +1326,42 @@ impl Lowerer {
         i
     }
 
+    /// `material { base a  top b  amount f }`: `b` over `a`, by `f`.
+    fn layered_material(&mut self, b: &Block) -> Result<usize, Error> {
+        if let Some(it) = b.items.iter().find(|it| !["base", "top", "amount"].contains(&it.key.as_str())) {
+            return Err(Error::new(it.span, format!("a layered material (with `base` and `top`) can't also set `{}`", it.key))
+                .hint("set it inside the `base` or `top` material instead"));
+        }
+        let mut layer = Layer { base: usize::MAX, top: usize::MAX, amount: 0.5, amount_fn: None };
+        for it in &b.items {
+            match it.key.as_str() {
+                "base" | "top" => {
+                    let i = match &it.value {
+                        Value::Block(m) if m.kind == "material" => self.material(m)?,
+                        v => {
+                            return Err(Error::new(it.span, format!("`{}` needs a material, got a {}", it.key, v.type_name()))
+                                .hint("give it a preset (`rubber`), a material variable, or `material { ... }`"))
+                        }
+                    };
+                    if it.key == "base" { layer.base = i } else { layer.top = i }
+                }
+                "amount" => unit_or_fn(it, "an amount function", &mut layer.amount, &mut layer.amount_fn)?,
+                _ => unreachable!(),
+            }
+        }
+        for (key, i) in [("base", layer.base), ("top", layer.top)] {
+            if i == usize::MAX {
+                return Err(Error::new(b.span, format!("this layered material has no `{key}`"))
+                    .hint("a layered material needs both: `material { base painted  top rusty  amount rust }`"));
+            }
+        }
+        // a fixed amount of 0 or 1 is just one of the two
+        if layer.amount_fn.is_none() && (layer.amount == 0.0 || layer.amount == 1.0) {
+            return Ok(if layer.amount == 0.0 { layer.base } else { layer.top });
+        }
+        Ok(self.intern(Material { layer: Some(layer), ..Material::default() }))
+    }
+
     fn camera(&mut self, b: &Block) -> Result<(), Error> {
         check_keys(b, &["position", "look_at", "up", "fov", "aperture", "focus_distance"], false)?;
         let c = &mut self.scene.camera;
@@ -1549,11 +1614,15 @@ impl Lowerer {
     }
 
     fn material(&mut self, b: &Block) -> Result<usize, Error> {
+        const LAYER: [&str; 3] = ["base", "top", "amount"];
         check_keys(
             b,
-            &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength", "bump", "bump_strength"],
+            &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength", "bump", "bump_strength", "base", "top", "amount"],
             false,
         )?;
+        if b.items.iter().any(|it| LAYER.contains(&it.key.as_str())) {
+            return self.layered_material(b);
+        }
         let mut m = Material::default();
         let mut emission = DVec3::ZERO;
         let mut strength = 1.0;
@@ -1581,19 +1650,9 @@ impl Lowerer {
                         _ => ColorSource::Solid { color: as_color(it)? },
                     }
                 }
-                "metallic" => m.metallic = unit(it, as_num(it)?)?,
-                "roughness" => match &it.value {
-                    Value::Func(f) => {
-                        let f = trace::compile(f, it.span, Returns::Number, "a roughness function")?;
-                        match f.ops[f.outputs[0] as usize] {
-                            // doesn't depend on the point: a plain number
-                            crate::func::Op::Const(c) => m.roughness = c.clamp(0.0, 1.0),
-                            _ => m.roughness_fn = Some(f),
-                        }
-                    }
-                    _ => m.roughness = unit(it, as_num(it)?)?,
-                },
-                "transmission" => m.transmission = unit(it, as_num(it)?)?,
+                "metallic" => unit_or_fn(it, "a metallic function", &mut m.metallic, &mut m.metallic_fn)?,
+                "roughness" => unit_or_fn(it, "a roughness function", &mut m.roughness, &mut m.roughness_fn)?,
+                "transmission" => unit_or_fn(it, "a transmission function", &mut m.transmission, &mut m.transmission_fn)?,
                 "ior" => {
                     let v = as_num(it)?;
                     if !(1.0..=4.0).contains(&v) {
@@ -1601,7 +1660,26 @@ impl Lowerer {
                     }
                     m.ior = v;
                 }
-                "emission" => emission = as_color(it)?,
+                "emission" => match &it.value {
+                    Value::Func(f) => {
+                        let f = trace::compile(f, it.span, Returns::Color, "an emission function")?;
+                        match f.outputs.iter().map(|&o| f.ops[o as usize]).collect::<Vec<_>>()[..] {
+                            // doesn't depend on the point: a plain color
+                            [Op::Const(r), Op::Const(g), Op::Const(b)] => {
+                                m.emission_fn = None;
+                                emission = srgb_to_linear(DVec3::new(r, g, b).clamp(DVec3::ZERO, DVec3::ONE));
+                            }
+                            _ => {
+                                m.emission_fn = Some(f);
+                                emission = DVec3::ONE;
+                            }
+                        }
+                    }
+                    _ => {
+                        m.emission_fn = None;
+                        emission = as_color(it)?;
+                    }
+                },
                 "emission_strength" => strength = as_num(it)?.max(0.0),
                 "bump" => {
                     m.bump = match &it.value {

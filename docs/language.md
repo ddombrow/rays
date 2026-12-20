@@ -585,13 +585,14 @@ material gold { roughness 0.4 }            // a preset, modified
 |---|---|---|
 | `color` | 0.8 gray | base color, `checker(a, b, size)`, or a function of the point (below) |
 | `roughness` | 0.5 | 0 = mirror-smooth, 1 = fully matte; or a function of the point (below) |
-| `metallic` | 0 | 1 = metal (`color` tints reflections) |
-| `transmission` | 0 | 1 = glass-like (`color` tints transmitted light) |
+| `metallic` | 0 | 1 = metal (`color` tints reflections); or a function (below) |
+| `transmission` | 0 | 1 = glass-like (`color` tints transmitted light); or a function (below) |
 | `ior` | 1.5 | index of refraction for transmission (water 1.33, diamond 2.42) |
-| `emission` | black | glow color |
+| `emission` | black | glow color; or a color function (below) |
 | `emission_strength` | 1 | glow brightness (try 2–20) |
 | `bump` | none | a height function of the point, in meters: fine relief without geometry (below) |
 | `bump_strength` | 1 | multiplies the bump's height (0 turns it off) |
+| `base`, `top`, `amount` | | a layered material: `top` over `base` by `amount` (below) |
 
 Presets: `white matte plastic rubber chrome mirror steel silver gold
 copper brass glass water diamond`.
@@ -644,22 +645,65 @@ bump functions (and color functions) as graphs of its own math and noise
 nodes, so Cycles computes the same relief. `rays view`, USD's preview
 surface and the Cycles XML export ignore bump.
 
-### Varying roughness
+### Properties from functions
 
-`roughness` also takes a function of the point returning a number: wet
-patches, polished wear, rust on metal. Values are clamped to 0..1 at each
-point (as in Cycles), so a function may overshoot to make sharp edges.
+`roughness`, `metallic` and `transmission` also take a function of the
+point returning a number, and `emission` a function returning a color (read
+like a color function, then multiplied by `emission_strength`). Numbers are
+clamped to 0..1 at each point (as in Cycles), so a function may overshoot to
+make sharp edges. Uses: wet patches and puddles, polished wear, rust
+eating into steel, frosted bands on glass, lit windows on a facade.
 
 ```
 fn puddles(p) = smoothstep(0.1, 0.25, fbm(p * 0.8, 3))         // 0 in puddles
 plane { material { color #6b6560  roughness puddles } }      // a mirror where it's wet
-fn worn(p) = 0.15 + 0.5 * smoothstep(0.2, 0.6, noise(p * 6))   // polished patches
-box { material { metallic 1  color #b08d57  roughness worn } }
+
+fn rust(p) = smoothstep(0.1, 0.4, fbm(p * 4, 4))                // 1 where rusted
+fn steel(p) = mix(#9a9ea3, #7a3e1c, rust(p))
+fn bare(p) = 1 - rust(p)
+fn pitted(p) = mix(0.25, 0.9, rust(p))
+box { material { color steel  metallic bare  roughness pitted } }
+
+// lit windows: a grid of panes, some on and some off
+fn pane(p) = step(0.15, (p.x * 2) % 1) * step(0.2, (p.y * 1.5) % 1)
+fn lit(p) = step(0.2, noise(<floor(p.x * 2) + 0.5, floor(p.y * 1.5) + 0.5, 0.5>))
+fn windows(p) = mix(#000000, #ffc070, pane(p) * lit(p))
+box { size <6, 4, 0.2>  material { color #3a3a40  emission windows  emission_strength 4 } }
 ```
 
-Wet things are also darker: use the same function in the color, e.g.
-`fn ground(p) = mix(#3a3633, #6b6560, puddles(p))`. Previews (`rays view`,
-USD's preview surface) show such surfaces at roughness 0.5.
+One function can drive several properties so they stay in step: wet
+things are darker *and* glossier, rust is brown, rough *and* not metal.
+Previews (`rays view`, USD's preview surface) use the plain defaults for
+these properties. Glowing materials light their surroundings, but only
+through bounced light, which is noisier than a real light (see Lights).
+
+### Layered materials
+
+A material can be two materials blended: `top` over `base`, by an
+`amount` from 0 (all base) to 1 (all top), a number or a function of the
+point. Paint chipped off rusty steel, moss on stone, dirt over anything:
+each layer is a whole material with its own color, roughness, metal, bump
+and glow, so a glossy paint and a matte rust stay themselves where they
+meet.
+
+```
+let steel = material { color #8d9096  metallic 1  roughness 0.3 }
+let paint = material { color #3d5c46  roughness 0.4 }
+fn painted(p) = smoothstep(0.08, 0.14, 0.5 * fbm(p * 9, 5) + p.y * 1.2 - 0.1)
+box { material { base steel  top paint  amount painted } }
+
+let stone = material { color #b9b2a5  roughness 0.8 }
+let moss = material { color #2f4a1c  roughness 1 }
+fn moss_on_top(p) = smoothstep(0.55, 0.75, p.y + 0.3 * fbm(p * 4, 4))
+sphere { material { base stone  top moss  amount moss_on_top } }
+```
+
+`amount` defaults to 0.5 and is clamped to 0..1 at each point. Layers
+nest: `base` or `top` can itself be a layered material. A layered
+material only takes `base`, `top` and `amount`; set everything else in
+the layers. This is Cycles' Mix Shader (and MaterialX's `mix`): exports
+carry it exactly. Previews show one layer: the base, or the top when a
+fixed `amount` is above one half.
 
 ## Tips for good images
 

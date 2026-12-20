@@ -25,6 +25,55 @@ pub struct Scene {
     pub objects: Vec<Node>,
 }
 
+impl Scene {
+    /// The material to shade with at `p` for material `i`: a layered
+    /// material picks its top with probability `amount` (so on average the
+    /// two blend, like Cycles' Mix Shader), recursively. `u` is a uniform
+    /// random number in [0, 1); it is reused, rescaled, at each level.
+    pub fn shading_material(&self, mut i: usize, p: DVec3, mut u: f64) -> &Material {
+        loop {
+            let m = &self.materials[i];
+            let Some(l) = &m.layer else { return m };
+            let a = l.amount_at(p);
+            if u < a {
+                i = l.top;
+                u /= a;
+            } else {
+                i = l.base;
+                u = (u - a) / (1.0 - a);
+            }
+        }
+    }
+
+    /// A single material standing for material `i` in previews: a layered
+    /// material shows its base, or its top when the amount is a number
+    /// above one half.
+    pub fn preview_material(&self, mut i: usize) -> &Material {
+        loop {
+            let m = &self.materials[i];
+            let Some(l) = &m.layer else { return m };
+            i = if l.amount_fn.is_none() && l.amount > 0.5 { l.top } else { l.base };
+        }
+    }
+}
+
+/// A layered material: `top` over `base`, blended by `amount` (0 = all
+/// base, 1 = all top; clamped per point, as Cycles' Mix Shader does).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Layer {
+    pub base: usize,
+    pub top: usize,
+    pub amount: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_fn: Option<Func>,
+}
+
+impl Layer {
+    pub fn amount_at(&self, p: DVec3) -> f64 {
+        self.amount_fn.as_ref().map_or(self.amount, |f| saturate(f.value(p)))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub width: u32,
@@ -161,11 +210,7 @@ impl ColorSource {
                 let q = (p / *size).floor();
                 if (q.x + q.y + q.z).rem_euclid(2.0) < 0.5 { *a } else { *b }
             }
-            ColorSource::Function { func } => {
-                let c = func.color(p);
-                let c = if c.is_finite() { c.clamp(DVec3::ZERO, DVec3::ONE) } else { DVec3::ZERO };
-                crate::lang::lower::srgb_to_linear(c)
-            }
+            ColorSource::Function { func } => function_color(func, p),
         }
     }
 }
@@ -177,7 +222,8 @@ pub struct Material {
     pub roughness: f64,
     pub transmission: f64,
     pub ior: f64,
-    /// Emitted radiance (linear color × strength).
+    /// Emitted radiance (linear color × strength). With `emission_fn`, the
+    /// strength alone (all three channels), applied to the function's color.
     pub emission: DVec3,
     /// Bump: a height in meters (world space, along the normal) whose
     /// gradient tilts the shading normal; `bump_strength` is folded in.
@@ -187,16 +233,63 @@ pub struct Material {
     /// does); `roughness` then only serves previews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roughness_fn: Option<Func>,
+    /// Metallic as a function of the point, clamped to [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_fn: Option<Func>,
+    /// Transmission as a function of the point, clamped to [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission_fn: Option<Func>,
+    /// Emission color as a function of the point (sRGB, read like a color
+    /// function), times `emission`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emission_fn: Option<Func>,
+    /// When set, this material is a blend of two others (indices into
+    /// `Scene::materials`) and its own properties are unused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Layer>,
+}
+
+/// A color function's linear color at `p`: its sRGB output clamped to
+/// [0, 1] (non-finite → black).
+pub fn function_color(func: &Func, p: DVec3) -> DVec3 {
+    let c = func.color(p);
+    let c = if c.is_finite() { c.clamp(DVec3::ZERO, DVec3::ONE) } else { DVec3::ZERO };
+    crate::lang::lower::srgb_to_linear(c)
+}
+
+/// A number in [0, 1] from a function: NaN → 0 and ∞ → 1, as Cycles'
+/// `saturatef`.
+#[allow(clippy::manual_clamp)] // `clamp` would keep NaN
+fn saturate(v: f64) -> f64 {
+    v.max(0.0).min(1.0)
 }
 
 impl Material {
     /// Roughness at world point `p`.
     pub fn roughness_at(&self, p: DVec3) -> f64 {
-        match &self.roughness_fn {
-            // NaN → 0 and ∞ → 1, as Cycles' saturatef
-            Some(f) => f.value(p).max(0.0).min(1.0),
-            None => self.roughness,
+        self.roughness_fn.as_ref().map_or(self.roughness, |f| saturate(f.value(p)))
+    }
+
+    pub fn metallic_at(&self, p: DVec3) -> f64 {
+        self.metallic_fn.as_ref().map_or(self.metallic, |f| saturate(f.value(p)))
+    }
+
+    pub fn transmission_at(&self, p: DVec3) -> f64 {
+        self.transmission_fn.as_ref().map_or(self.transmission, |f| saturate(f.value(p)))
+    }
+
+    /// Emitted radiance at `p`.
+    pub fn emission_at(&self, p: DVec3) -> DVec3 {
+        match &self.emission_fn {
+            Some(func) => self.emission * function_color(func, p),
+            None => self.emission,
         }
+    }
+
+    /// Whether the material may be partly transparent somewhere.
+    /// (A layered material says yes: it would take the scene to tell.)
+    pub fn may_transmit(&self) -> bool {
+        self.transmission > 0.0 || self.transmission_fn.is_some() || self.layer.is_some()
     }
 }
 
@@ -211,6 +304,10 @@ impl Default for Material {
             emission: DVec3::ZERO,
             bump: None,
             roughness_fn: None,
+            metallic_fn: None,
+            transmission_fn: None,
+            emission_fn: None,
+            layer: None,
         }
     }
 }
@@ -284,4 +381,30 @@ pub enum Node {
     Isosurface { func: Func, threshold: f64, min: DVec3, max: DVec3, transform: DMat4, material: usize },
     /// One placement of `Scene::meshes[mesh]`.
     Mesh { mesh: usize, transform: DMat4, material: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Picking a layer per hit blends them in the right proportions, down
+    /// nested layers too.
+    #[test]
+    fn layers_are_picked_in_proportion() {
+        let plain = |c: f64| Material { color: ColorSource::Solid { color: DVec3::splat(c) }, ..Material::default() };
+        let layer = |base, top, amount| Material { layer: Some(Layer { base, top, amount, amount_fn: None }), ..Material::default() };
+        let mut scene: Scene = serde_json::from_str(&serde_json::to_string(&crate::lang::compile("").unwrap()).unwrap()).unwrap();
+        scene.materials = vec![plain(0.0), plain(1.0), plain(2.0), layer(0, 1, 0.25), layer(3, 2, 0.5)];
+        // material 4: half 2, half (3/4 of 0, 1/4 of 1)
+        let n = 100_000;
+        let mut counts = [0.0; 3];
+        for k in 0..n {
+            let u = (k as f64 + 0.5) / n as f64;
+            let m = scene.shading_material(4, DVec3::ZERO, u);
+            counts[m.color.at(DVec3::ZERO).x as usize] += 1.0 / n as f64;
+        }
+        for (got, want) in counts.iter().zip([0.375, 0.125, 0.5]) {
+            assert!((got - want).abs() < 1e-3, "{counts:?}");
+        }
+    }
 }

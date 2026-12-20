@@ -47,13 +47,6 @@ struct Aux {
     normal: DVec3,
 }
 
-/// Mirrors and clear glass show other surfaces; the denoiser guides should
-/// describe what is seen through them, not the mirror itself.
-/// `alpha`: the BSDF's at the hit (roughness < 0.1 ⇔ alpha < 0.01).
-fn see_through(m: &crate::scene::Material, alpha: f64) -> bool {
-    alpha < 0.01 && ((1.0 - m.metallic) * m.transmission >= 0.5 || m.metallic >= 0.5)
-}
-
 /// Map a linear luminance to a rough display value in [0, 1] (highlight
 /// compression + gamma 2), so noise is judged as the eye would see it.
 fn perceptual(lum: f64) -> f64 {
@@ -247,7 +240,8 @@ impl<'a> Renderer<'a> {
                 break;
             };
 
-            let mat = &self.scene.materials[hit.mat as usize];
+            // a layered material picks one of its layers here
+            let mat = self.scene.shading_material(hit.mat as usize, hit.p, rng.f());
 
             // Emission. Light bodies are MIS-weighted against light sampling.
             if hit.light != NO_LIGHT {
@@ -259,8 +253,9 @@ impl<'a> Renderer<'a> {
                 }
                 break;
             }
-            if mat.emission != DVec3::ZERO {
-                l += clamp(beta * mat.emission, depth);
+            let emission = mat.emission_at(hit.p);
+            if emission != DVec3::ZERO {
+                l += clamp(beta * emission, depth);
             }
             if depth == s.bounces {
                 break;
@@ -270,10 +265,10 @@ impl<'a> Renderer<'a> {
             let bsdf = Bsdf::new(mat, hit.p, hit.n, wo);
             if aux.is_none() {
                 let base = bsdf::base_color(mat, hit.p);
-                if see_through(mat, bsdf.alpha()) && depth < 4 {
+                if bsdf.see_through() && depth < 4 {
                     aux_tint *= base;
                 } else {
-                    let albedo = if mat.emission != DVec3::ZERO { mat.emission.min(DVec3::ONE) } else { base };
+                    let albedo = if emission != DVec3::ZERO { emission.min(DVec3::ONE) } else { base };
                     aux = Some(Aux { albedo: aux_tint * albedo, normal: bsdf.normal() });
                 }
             }

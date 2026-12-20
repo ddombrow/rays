@@ -113,28 +113,31 @@ impl Bsdf {
         let albedo = base_color(m, p);
         let r = m.roughness_at(p);
         let alpha = (r * r).max(1e-4);
-        let p_trans = (1.0 - m.metallic) * m.transmission;
+        let (metallic, transmission) = (m.metallic_at(p), m.transmission_at(p));
+        let p_trans = (1.0 - metallic) * transmission;
         let n_v = n.dot(wo).max(1e-6);
-        let spec_f = schlick(DVec3::splat(0.04).lerp(albedo, m.metallic), n_v);
+        let spec_f = schlick(DVec3::splat(0.04).lerp(albedo, metallic), n_v);
         let w_spec = luminance(spec_f).max(0.15);
-        let w_diff = (1.0 - m.metallic) * (1.0 - m.transmission) * luminance(albedo);
+        let w_diff = (1.0 - metallic) * (1.0 - transmission) * luminance(albedo);
         let p_spec = if w_spec + w_diff > 0.0 { w_spec / (w_spec + w_diff) } else { 1.0 };
         Bsdf {
             n,
             ng,
             albedo,
-            metallic: m.metallic,
+            metallic,
             alpha,
-            transmission: m.transmission,
+            transmission,
             eta: if front { m.ior } else { 1.0 / m.ior },
             p_trans,
             p_spec,
         }
     }
 
-    /// GGX alpha: roughness², at least 1e-4.
-    pub fn alpha(&self) -> f64 {
-        self.alpha
+    /// Mirrors and clear glass show other surfaces: the denoiser guides
+    /// should describe what is seen through them (roughness < 0.1 ⇔
+    /// alpha < 0.01).
+    pub fn see_through(&self) -> bool {
+        self.alpha < 0.01 && ((1.0 - self.metallic) * self.transmission >= 0.5 || self.metallic >= 0.5)
     }
 
     pub fn normal(&self) -> DVec3 {

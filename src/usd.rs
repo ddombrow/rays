@@ -36,7 +36,7 @@ use openusd::vt::{self, Value};
 
 use crate::func::{Func, Op};
 use crate::mesh::{mesh_scene, Detail, MeshPart};
-use crate::scene::{ColorSource, Light, Material, Node, Scene, Shape, Sky};
+use crate::scene::{ColorSource, Light, Node, Scene, Shape, Sky};
 
 /// Export `scene` to `out` (format by extension). `base` is where the scene
 /// file is, for HDRI paths. Returns notes on what could not be carried over.
@@ -88,7 +88,7 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
         if matches!(obj, Node::Primitive { light: Some(_), .. }) {
             continue; // the UsdLux light draws itself
         }
-        let mat = &scene.materials[part.material];
+        let mat = scene.preview_material(part.material);
         if part.instances.len() <= 1 {
             // drawn once: a plain object (a lone mesh placement keeps its
             // transform, and its colors are taken in world space)
@@ -148,9 +148,9 @@ fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Res
     if proto_color {
         notes.push("USD previews show patterned colors on instanced meshes as one color per placement (Cycles computes them)".into());
     }
-    for (i, m) in scene.materials.iter().enumerate() {
+    for i in 0..scene.materials.len() {
         let fallback = mean.get(&i).map(|(sum, n)| *sum / *n).unwrap_or(DVec3::splat(0.5));
-        material(&mut l, &format!("/World/Looks/mat_{i}"), m, fallback);
+        material(&mut l, &format!("/World/Looks/mat_{i}"), scene, i, fallback);
     }
     Ok(l.finish())
 }
@@ -265,8 +265,10 @@ fn bind(l: &mut Layer, path: &str, material: usize) {
 }
 
 /// `fallback`: the color where a patterned color's primvar can't be read.
-fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
+fn material(l: &mut Layer, path: &str, scene: &Scene, i: usize, fallback: DVec3) {
     l.prim(path, "Material", Specifier::Def);
+    // a layered material previews as one of its layers
+    let m = scene.preview_material(i);
     let patterned = !matches!(m.color, ColorSource::Solid { .. });
 
     // UsdPreviewSurface: what every USD reader understands
@@ -289,24 +291,49 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
         // the nearest it has to glass: see-through in previews
         l.attr(&ps, "inputs:opacity", "float", Value::Float((1.0 - m.transmission).max(0.1) as f32));
     }
-    if m.emission != DVec3::ZERO {
+    if m.emission != DVec3::ZERO && m.emission_fn.is_none() {
         l.attr(&ps, "inputs:emissiveColor", "color3f", Value::Vec3f(v3f(m.emission)));
     }
     l.attr(&ps, "outputs:surface", "token", Value::None);
     l.connect(path, "outputs:surface", "token", &format!("{ps}.outputs:surface"));
 
     // Cycles' own nodes, for HdCycles (the `cycles` render context)
-    let bsdf = format!("{path}/CyclesBsdf");
+    let out = cycles_surface(l, &format!("{path}/"), scene, i);
+    l.connect(path, "outputs:cycles:surface", "token", &out);
+}
+
+/// Material `i` as a Cycles closure, its nodes named `{p}Cycles…`; returns
+/// the closure output's path. A layered material mixes its two layers'
+/// closures with a Mix Shader (`p` grows by `Base`/`Top` for each).
+fn cycles_surface(l: &mut Layer, p: &str, scene: &Scene, i: usize) -> String {
+    let m = &scene.materials[i];
+    if let Some(layer) = &m.layer {
+        let base = cycles_surface(l, &format!("{p}Base"), scene, layer.base);
+        let top = cycles_surface(l, &format!("{p}Top"), scene, layer.top);
+        let fac = match &layer.amount_fn {
+            Some(f) => cycles_func(l, &format!("{p}CyclesAmount"), f).remove(0),
+            None => In::Value(layer.amount),
+        };
+        // (1 - fac) · closure1 + fac · closure2; Cycles clamps fac to [0, 1]
+        let mix = format!("{p}CyclesMix");
+        shader(l, &mix, "cycles_mix_closure");
+        input(l, &mix, "inputs:fac", fac);
+        l.connect(&mix, "inputs:closure1", "token", &base);
+        l.connect(&mix, "inputs:closure2", "token", &top);
+        l.attr(&mix, "outputs:closure", "token", Value::None);
+        return format!("{mix}.outputs:closure");
+    }
+    let bsdf = format!("{p}CyclesBsdf");
     shader(l, &bsdf, "cycles_principled_bsdf");
     match &m.color {
         ColorSource::Solid { color } => {
             l.attr(&bsdf, "inputs:base_color", "color3f", Value::Vec3f(v3f(*color)));
         }
         ColorSource::Checker { a, b, size } => {
-            let geo = format!("{path}/CyclesGeometry");
+            let geo = format!("{p}CyclesGeometry");
             shader(l, &geo, "cycles_geometry");
             l.attr(&geo, "outputs:position", "point3f", Value::None);
-            let ck = format!("{path}/CyclesChecker");
+            let ck = format!("{p}CyclesChecker");
             shader(l, &ck, "cycles_checker_texture");
             l.connect(&ck, "inputs:vector", "point3f", &format!("{geo}.outputs:position"));
             // Cycles' color1 is where floor(x)+floor(y)+floor(z) is odd
@@ -317,38 +344,41 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
             l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{ck}.outputs:color"));
         }
         ColorSource::Function { func } => {
-            let rgb = cycles_func(l, &format!("{path}/CyclesColor"), &linear_color(func));
-            let cc = format!("{path}/CyclesCombineColor");
-            shader(l, &cc, "cycles_combine_color");
-            for (name, c) in ["r", "g", "b"].iter().zip(rgb) {
-                input(l, &cc, &format!("inputs:{name}"), c);
-            }
-            l.attr(&cc, "outputs:color", "color3f", Value::None);
-            l.connect(&bsdf, "inputs:base_color", "color3f", &format!("{cc}.outputs:color"));
+            let c = cycles_color(l, &format!("{p}CyclesColor"), func);
+            l.connect(&bsdf, "inputs:base_color", "color3f", &c);
         }
     }
-    l.attr(&bsdf, "inputs:metallic", "float", Value::Float(m.metallic as f32));
-    match &m.roughness_fn {
-        // Cycles clamps it to [0, 1] itself, as rays does
-        Some(f) => {
-            let r = cycles_func(l, &format!("{path}/CyclesRoughness"), f).remove(0);
-            input(l, &bsdf, "inputs:roughness", r);
-        }
-        None => {
-            l.attr(&bsdf, "inputs:roughness", "float", Value::Float(m.roughness as f32));
-        }
+    // Cycles clamps these to [0, 1] itself, as rays does
+    for (name, plain, func) in [
+        ("metallic", m.metallic, &m.metallic_fn),
+        ("roughness", m.roughness, &m.roughness_fn),
+        ("transmission_weight", m.transmission, &m.transmission_fn),
+    ] {
+        let v = match func {
+            Some(f) => cycles_func(l, &format!("{p}Cycles_{name}"), f).remove(0),
+            None => In::Value(plain),
+        };
+        input(l, &bsdf, &format!("inputs:{name}"), v);
     }
     l.attr(&bsdf, "inputs:ior", "float", Value::Float(m.ior as f32));
-    l.attr(&bsdf, "inputs:transmission_weight", "float", Value::Float(m.transmission as f32));
-    if m.emission != DVec3::ZERO {
-        l.attr(&bsdf, "inputs:emission_color", "color3f", Value::Vec3f(v3f(m.emission)));
-        l.attr(&bsdf, "inputs:emission_strength", "float", Value::Float(1.0));
+    match &m.emission_fn {
+        Some(f) => {
+            // `emission` holds the strength
+            let c = cycles_color(l, &format!("{p}CyclesEmission"), f);
+            l.connect(&bsdf, "inputs:emission_color", "color3f", &c);
+            l.attr(&bsdf, "inputs:emission_strength", "float", Value::Float(m.emission.x as f32));
+        }
+        None if m.emission != DVec3::ZERO => {
+            l.attr(&bsdf, "inputs:emission_color", "color3f", Value::Vec3f(v3f(m.emission)));
+            l.attr(&bsdf, "inputs:emission_strength", "float", Value::Float(1.0));
+        }
+        None => {}
     }
     if let Some(f) = &m.bump
-        && let h @ In::Link(_) = cycles_func(l, &format!("{path}/CyclesBump"), f).remove(0)
+        && let h @ In::Link(_) = cycles_func(l, &format!("{p}CyclesBump"), f).remove(0)
     {
         // Distance 1: the height is in scene units, as rays reads it
-        let bump = format!("{path}/CyclesBumpNormal");
+        let bump = format!("{p}CyclesBumpNormal");
         shader(l, &bump, "cycles_bump");
         l.attr(&bump, "inputs:distance", "float", Value::Float(1.0));
         l.attr(&bump, "inputs:strength", "float", Value::Float(1.0));
@@ -357,7 +387,7 @@ fn material(l: &mut Layer, path: &str, m: &Material, fallback: DVec3) {
         l.connect(&bsdf, "inputs:normal", "normal3f", &format!("{bump}.outputs:normal"));
     }
     l.attr(&bsdf, "outputs:bsdf", "token", Value::None);
-    l.connect(path, "outputs:cycles:surface", "token", &format!("{bsdf}.outputs:bsdf"));
+    format!("{bsdf}.outputs:bsdf")
 }
 
 /// A float input of a Cycles node: a value or a connection.
@@ -465,6 +495,19 @@ fn cycles_func(l: &mut Layer, prefix: &str, f: &Func) -> Vec<In> {
     f.outputs.iter().map(|&o| regs[o as usize].clone()).collect()
 }
 
+/// A color function as Cycles nodes ending in a Combine Color; returns its
+/// output's path.
+fn cycles_color(l: &mut Layer, prefix: &str, f: &Func) -> String {
+    let rgb = cycles_func(l, prefix, &linear_color(f));
+    let cc = format!("{prefix}Combine");
+    shader(l, &cc, "cycles_combine_color");
+    for (name, c) in ["r", "g", "b"].iter().zip(rgb) {
+        input(l, &cc, &format!("inputs:{name}"), c);
+    }
+    l.attr(&cc, "outputs:color", "color3f", Value::None);
+    format!("{cc}.outputs:color")
+}
+
 /// `f`'s color outputs as `ColorSource::at` reads them: clamped to [0, 1]
 /// (non-finite → 0) and taken from sRGB to linear, appended as ops.
 fn linear_color(f: &Func) -> Func {
@@ -514,6 +557,7 @@ fn math(l: &mut Layer, prefix: &str, n: &mut usize, ty: &str, args: &[In]) -> In
     l.attr(&p, "outputs:value", "float", Value::None);
     In::Link(format!("{p}.outputs:value"))
 }
+
 
 fn shader(l: &mut Layer, path: &str, id: &str) {
     l.prim(path, "Shader", Specifier::Def);
@@ -851,8 +895,36 @@ mod tests {
             fn wet(p) = 0.2 + 0.3 * noise(p * 4)
             plane { material { roughness wet } }",
         );
-        assert!(text.contains("CyclesRoughness_"));
+        assert!(text.contains("Cycles_roughness_"));
         assert!(text.contains("inputs:roughness.connect"));
+    }
+
+    #[test]
+    fn property_functions_feed_the_bsdf() {
+        let text = export_text(
+            "camera { position <0,1,-3>  look_at <0,0,0> }
+            fn rust(p) = smoothstep(0.2, 0.5, noise(p * 3))
+            fn glow(p) = mix(#000000, #ffcc66, step(0.5, p.x % 1))
+            plane { material { metallic rust  transmission rust  emission glow  emission_strength 4 } }",
+        );
+        for want in ["inputs:metallic.connect", "inputs:transmission_weight.connect", "inputs:emission_color.connect", "float inputs:emission_strength = 4"] {
+            assert!(text.contains(want), "no {want} in the layer");
+        }
+    }
+
+    #[test]
+    fn layered_materials_mix_closures() {
+        let text = export_text(
+            "camera { position <0,1,-3>  look_at <0,0,0> }
+            fn peel(p) = step(0, p.y)
+            sphere { material { base gold  top material { base rubber  top glass  amount 0.3 }  amount peel } }",
+        );
+        // the inner layer is also a material of its own (mat_4), and is
+        // inlined into the outer one
+        assert_eq!(text.matches("cycles_mix_closure").count(), 3);
+        for want in ["TopCyclesMix", "BaseCyclesBsdf", "TopTopCyclesBsdf", "inputs:closure2.connect", "inputs:fac.connect", "outputs:cycles:surface.connect = </World/Looks/mat_"] {
+            assert!(text.contains(want), "no {want} in the layer");
+        }
     }
 
     #[test]
