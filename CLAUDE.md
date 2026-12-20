@@ -20,7 +20,9 @@ the result and iterate.
 - `src/spline.rs` — centripetal Catmull–Rom splines measured by arc length,
   rotation-minimizing frames, ear clipping. `sweep`, `revolve` and `loft`
   (in `lower.rs`, built on `outline` + `grid`) turn them into meshes, so
-  they share geometry like any mesh; so does `patch` (Bézier).
+  they share geometry like any mesh; so does `patch` (Bézier), and so does
+  `height_field` (image or function → grid; images are read at lowering,
+  relative to the scene's folder: `lang::compile_in`).
 - `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
@@ -54,8 +56,13 @@ the result and iterate.
   the scene goes through `mesh_scene` (one BLAS per part, TLAS instances
   for placements; light bodies get their own instance mask so shadow rays
   skip them). `trace.wgsl` ports `render::radiance`, `bsdf`, `lights` and
-  `sky` to f32: **change them together**. `funcgen.rs` compiles color
-  functions (tapes) to WGSL, noise included.
+  `sky` to f32: **change them together**. `funcgen.rs` runs runtime
+  functions like Cycles' SVM: all tapes become one `u32` program (registers
+  by liveness, constants loaded inline) for one interpreter, `color_fn`.
+  Don't compile tapes to WGSL: drivers inline every call site, and big
+  materials took minutes to compile or crashed the compiler. A new op
+  needs an `OPS` row and an `encode` arm. GPU tests skip only without a
+  GPU; a setup error fails them.
   f32 pitfalls met so far: GPU `cos` near 0 (precompute 1 − cos in f64 on
   the host), hit points on either side of y = 0 (checker cells: evaluate
   patterns just outside), offsets that must grow with coordinate size.
@@ -178,7 +185,7 @@ lighting and materials before calling a scene done.
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Cell patterns (`cell`, `worley`, `worley_edge`, `worley_id`; `examples/cells.ray`). Next for materials (chosen by studying IRTC entries): height fields, images and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Cell patterns (`cell`, `worley`, `worley_edge`, `worley_id`; `examples/cells.ray`). Height fields from images or functions (`height_field`, `examples/terrain.ray`). Next for materials (chosen by studying IRTC entries): images (textures) and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
 3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
    content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.
@@ -194,9 +201,8 @@ lighting and materials before calling a scene done.
    Next: the same graphs as MaterialX, for Hydra delegates other than Cycles.
    Then a Cycles-grade BSDF.
 
-Later: height fields from greyscale images (`height_field`, and images
-readable inside runtime functions); volumetric media with runtime-function
-densities (clouds, à la MakeCloud).
+Later: images readable inside runtime functions; volumetric media with
+runtime-function densities (clouds, à la MakeCloud).
 
 Mixed-representation CSG: exact ray-CSG where every shape can report
 inside-segments; otherwise convert to watertight meshes.

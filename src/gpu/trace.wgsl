@@ -3,8 +3,8 @@
 // meshes with hardware ray queries. `bsdf`, `lights` and `sky` follow the
 // CPU modules of the same names line by line; keep them in step.
 //
-// The host appends `fn color_fn(k: u32, p: vec3f) -> vec3f`, compiled from
-// the scene's color functions (see `gpu/funcgen.rs`).
+// The host appends `fn color_fn(k: u32, p: vec3f) -> vec3f`, an
+// interpreter for the scene's runtime functions (see `gpu/funcgen.rs`).
 
 enable wgpu_ray_query;
 
@@ -86,6 +86,8 @@ struct Light {
 @group(0) @binding(7) var<storage, read> hdri: array<f32>;
 /// Sums over samples: color, then albedo, then normal (w × h each).
 @group(0) @binding(8) var<storage, read_write> accum: array<vec4f>;
+/// Runtime functions as a program for `color_fn` (see `gpu::funcgen`).
+@group(0) @binding(9) var<storage, read> prog: array<u32>;
 
 // ---------------------------------------------------------------- random
 

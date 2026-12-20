@@ -4,7 +4,7 @@
 //! and traced as triangles: wgpu only builds triangle acceleration
 //! structures, so curved shapes are approximated, unlike the CPU renderer's
 //! exact intersections. Shading (`trace.wgsl`) is a port of the CPU
-//! integrator in f32; color functions are compiled to WGSL (`funcgen`).
+//! integrator in f32; runtime functions run in an interpreter (`funcgen`).
 //! Each pass takes one sample per pixel; there is no adaptive sampling.
 
 mod funcgen;
@@ -442,7 +442,9 @@ impl<'a> GpuRenderer<'a> {
             mapped_at_creation: false,
         });
 
-        let source = format!("{SHADER}\n{}", funcgen::color_fns(&funcs));
+        let prog = funcgen::program(&funcs)?;
+        let prog_buf = storage("functions", bytemuck::cast_slice(&prog), wgpu::BufferUsages::empty());
+        let source = format!("{SHADER}\n{}", funcgen::interpreter());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -469,6 +471,7 @@ impl<'a> GpuRenderer<'a> {
                 wgpu::BindGroupEntry { binding: 6, resource: light_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: hdri_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: prog_buf.as_entire_binding() },
             ],
         });
         if let Some(e) = pollster::block_on(scope.pop()) {
@@ -593,6 +596,13 @@ mod tests {
 
     /// The GPU's mean color agrees with the CPU renderer's on a scene with
     /// every light type, a checker floor, glass and a color function.
+    /// Without a GPU with ray queries the tests skip themselves; any other
+    /// setup error (an invalid shader, say) fails them.
+    fn skip(e: String) {
+        assert!(e.starts_with("no GPU found") || e.contains("has no hardware ray tracing"), "GPU setup failed: {e}");
+        eprintln!("skipped: {e}");
+    }
+
     /// Skipped where there is no GPU with ray queries.
     #[test]
     fn matches_the_cpu_renderer() {
@@ -613,10 +623,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();
@@ -645,10 +652,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();
@@ -678,10 +682,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();
@@ -711,10 +712,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();
@@ -744,10 +742,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();
@@ -795,10 +790,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipped: {e}");
-                return;
-            }
+            Err(e) => return skip(e),
         };
         let g = gpu.render(|_, _| {}).unwrap();
         let mut cpu_scene = scene.clone();

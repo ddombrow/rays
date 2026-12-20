@@ -90,7 +90,7 @@ fn load(path: &Path) -> Result<Scene, String> {
     if path.extension().is_some_and(|e| e == "json") {
         return serde_json::from_str(&src).map_err(|e| format!("{}: invalid scene JSON: {e}", path.display()));
     }
-    rays::lang::compile(&src).map_err(|e| e.render(&path.display().to_string(), &src))
+    rays::lang::compile_in(&src, path.parent().unwrap_or(Path::new("."))).map_err(|e| e.render(&path.display().to_string(), &src))
 }
 
 fn run(a: Args) -> Result<(), String> {

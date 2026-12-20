@@ -29,6 +29,18 @@ pub fn compile(src: &str) -> Result<Scene, Error> {
     })
 }
 
+/// Compile a scene read from a file in `dir`: relative paths in it (height
+/// field images) start there.
+pub fn compile_in(src: &str, dir: &std::path::Path) -> Result<Scene, Error> {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || lower::with_scene_dir(dir, || compile_here(src)));
+        match worker.expect("can start a thread").join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 fn compile_here(src: &str) -> Result<Scene, Error> {
     let toks = lexer::lex(src)?;
     let stmts = parser::parse(toks)?;

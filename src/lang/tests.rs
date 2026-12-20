@@ -159,7 +159,8 @@ fn examples_compile() {
     for f in std::fs::read_dir("examples").unwrap() {
         let p = f.unwrap().path();
         if p.extension().is_some_and(|e| e == "ray") {
-            assert!(!ok(&std::fs::read_to_string(&p).unwrap()).objects.is_empty(), "{p:?}");
+            let scene = super::compile_in(&std::fs::read_to_string(&p).unwrap(), std::path::Path::new("examples"));
+            assert!(!scene.unwrap_or_else(|e| panic!("{p:?}: {}", e.msg)).objects.is_empty(), "{p:?}");
         }
     }
 }
@@ -909,4 +910,45 @@ fn area_light_errors() {
     fails("disk_light { width 1 }", 1, 14, &["not a property of `disk_light`"]);
     fails("rect_light { width -1 }", 1, 14, &["greater than 0"]);
     fails("disk_light { radus 1 }", 1, 14, &["did you mean `radius`"]);
+}
+
+#[test]
+fn height_fields() {
+    // an image: pixel (0, 0) at -x, -z; white is size.y high
+    let dir = std::env::temp_dir().join(format!("rays-hf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut img = image::ImageBuffer::<image::Luma<u16>, _>::new(3, 2);
+    img.put_pixel(0, 0, image::Luma([65535]));
+    img.put_pixel(2, 1, image::Luma([32768]));
+    img.save(dir.join("hf.png")).unwrap();
+    let scene = super::compile_in(r#"height_field { image "hf.png"  size <4, 2, 1> }"#, &dir).unwrap();
+    let m = &scene.meshes[0];
+    assert_eq!((m.positions.len(), m.triangles.len()), (6, 4));
+    assert_eq!(m.positions[0], [-2.0, 2.0, -0.5]);
+    assert_eq!(m.positions[5][0], 2.0);
+    assert_eq!(m.positions[5][2], 0.5);
+    assert!((m.positions[5][1] - 1.0).abs() < 1e-4);
+    // facing up, and smooth by default
+    for t in &m.triangles {
+        let [a, b, c] = t.map(|i| glam::Vec3::from(m.positions[i as usize]));
+        assert!((b - a).cross(c - a).y > 0.0);
+    }
+    assert_eq!(m.normals.len(), 6);
+    let err = super::compile_in(r#"height_field { image "nope.png"  size <1, 1, 1> }"#, &dir).unwrap_err();
+    assert!(err.msg.contains("can't find the image"), "{}", err.msg);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // a function: 0..1 at <x, 0, z>, exact normals from its slope
+    let s = ok("fn ramp(p) = 0.5 + 0.1 * p.x\nheight_field { function ramp  size <2, 3, 2>  resolution 4 }");
+    let m = &s.meshes[0];
+    assert_eq!(m.positions.len(), 25);
+    let n = glam::Vec3::from(m.normals[12]);
+    let want = glam::Vec3::new(-0.3, 1.0, 0.0).normalize();
+    assert!((n - want).length() < 1e-5, "{n} vs {want}");
+    assert!((m.positions[12][1] - 1.5).abs() < 1e-6);
+
+    fails("height_field { size <1, 1, 1> }", 1, 1, &["needs its heights", "image"]);
+    fails("fn f(p) = 0\nheight_field { function f }", 2, 1, &["needs a `size`"]);
+    fails("fn f(p) = 0\nheight_field { function f  image \"a.png\"  size <1, 1, 1> }", 2, 16, &["not both"]);
+    fails("height_field { image \"a.png\"  resolution 9  size <1, 1, 1> }", 1, 31, &["`resolution` is for function"]);
 }

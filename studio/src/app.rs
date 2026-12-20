@@ -213,8 +213,12 @@ struct CheckInput {
     source: String,
 }
 
-fn compile(file: Option<&str>, source: &str) -> std::result::Result<rays::scene::Scene, SourceError> {
-    rays::lang::compile(source).map_err(|e| SourceError {
+/// Compile `source`, reading relative paths (height field images) from the
+/// scene's folder in the workspace.
+fn compile(ws: &Workspace, file: Option<&str>, source: &str) -> std::result::Result<rays::scene::Scene, SourceError> {
+    let path = file.and_then(|f| ws.resolve(f).ok());
+    let dir = path.as_deref().and_then(Path::parent).unwrap_or(ws.root());
+    rays::lang::compile_in(source, dir).map_err(|e| SourceError {
         line: e.span.line,
         col: e.span.col,
         message: e.msg.clone(),
@@ -225,8 +229,8 @@ fn compile(file: Option<&str>, source: &str) -> std::result::Result<rays::scene:
 
 #[route(POST "/api/check")]
 async fn check(cx: &Cx, Json(input): Json<CheckInput>) -> Result<Json<CheckResult>> {
-    let _ = cx;
-    Ok(Json(match compile(input.file.as_deref(), &input.source) {
+    let studio = context::<Studio>(cx);
+    Ok(Json(match compile(&studio.ws, input.file.as_deref(), &input.source) {
         Ok(s) => CheckResult {
             ok: true,
             summary: format!(
@@ -281,7 +285,7 @@ struct RenderInput {
 #[route(POST "/api/render")]
 async fn render(cx: &Cx, Json(input): Json<RenderInput>) -> Result<Json<CheckResult>> {
     let studio = context::<Studio>(cx);
-    let mut scene = match compile(input.file.as_deref(), &input.source) {
+    let mut scene = match compile(&studio.ws, input.file.as_deref(), &input.source) {
         Ok(s) => s,
         Err(e) => return Ok(Json(CheckResult { error: Some(e), ..Default::default() })),
     };

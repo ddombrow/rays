@@ -107,6 +107,8 @@ difference {
 
 ![Cobbles, cracked mud and glazed tiles from cell patterns (Worley and per-cell random)](docs/images/cells.png)
 
+![A mountain lake: a valley height field from a function, an island from a 16-bit image, snow and rock by height and slope](docs/images/terrain.png)
+
 ![Snow dropped onto rocks and a log with trace](docs/images/snow.png)
 
 ![Random-walk pipes after Gilles Tran's MadPipe](docs/images/pipes.png)
@@ -149,7 +151,7 @@ Run `just` to list all recipes, or `cargo run --release -- --help` for the CLI.
 1. ✅ Language, scene IR, exact primitives and ray-CSG, path tracer, CLI
 2. ✅ Metaballs, isosurfaces and procedural colors (runtime functions),
    bump and every material property from functions, layered materials,
-   cell patterns; next, height fields and image textures
+   cell patterns, height fields; next, image textures
 3. Triangle meshes with instancing (✅); next, polygon-mesh modeling with
    semantic selectors (`top face`, not vertex 417) and subdivision surfaces
 4. Splines, sweeps, revolve, loft and Bézier patches (✅); next, NURBS

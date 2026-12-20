@@ -12,7 +12,7 @@ use super::trace::{self, Returns};
 use crate::func::{Func, Op};
 use crate::scene::*;
 
-const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "patch", "union", "intersection", "difference"];
+const GEOMETRY: &[&str] = &["sphere", "box", "cylinder", "cone", "plane", "torus", "blob", "isosurface", "mesh", "sweep", "revolve", "loft", "patch", "height_field", "union", "intersection", "difference"];
 const TRANSFORMS: &[&str] = &["translate", "rotate", "scale", "orient"];
 
 pub fn srgb_to_linear(c: DVec3) -> DVec3 {
@@ -50,7 +50,7 @@ struct MeshCache {
 }
 
 /// Properties that define a mesh's geometry.
-const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep", "revolve", "loft", "patch"];
+const MESH_PARAMS: &[&str] = &["vertex", "vertices", "triangle", "triangles", "smooth", "mesh", "sweep", "revolve", "loft", "patch", "height_field"];
 /// Properties that define a sweep's geometry.
 const SWEEP_PARAMS: &[&str] = &["path", "radius", "profile", "sides", "segments", "taper", "twist", "caps"];
 /// Properties that define a revolve's geometry.
@@ -59,10 +59,25 @@ const REVOLVE_PARAMS: &[&str] = &["profile", "angle", "sides", "segments", "caps
 const LOFT_PARAMS: &[&str] = &["path", "profiles", "positions", "sides", "segments", "caps"];
 /// Properties that define a Bézier patch.
 const PATCH_PARAMS: &[&str] = &["points", "steps"];
+/// Properties that define a height field.
+const HEIGHT_FIELD_PARAMS: &[&str] = &["image", "function", "size", "resolution", "smooth"];
+
+thread_local! {
+    /// The scene file's folder, where relative image paths start.
+    static SCENE_DIR: std::cell::RefCell<std::path::PathBuf> = std::cell::RefCell::new(std::path::PathBuf::from("."));
+}
+
+/// Run `f` with relative paths read from `dir`.
+pub fn with_scene_dir<R>(dir: &std::path::Path, f: impl FnOnce() -> R) -> R {
+    let old = SCENE_DIR.with(|d| d.replace(dir.to_path_buf()));
+    let r = f();
+    SCENE_DIR.with(|d| *d.borrow_mut() = old);
+    r
+}
 
 /// Blocks that become triangle meshes.
 fn is_mesh_kind(kind: &str) -> bool {
-    matches!(kind, "mesh" | "sweep" | "revolve" | "loft" | "patch")
+    matches!(kind, "mesh" | "sweep" | "revolve" | "loft" | "patch" | "height_field")
 }
 
 /// The properties that define a mesh-like block's geometry.
@@ -72,6 +87,7 @@ fn mesh_params(kind: &str) -> &'static [&'static str] {
         "revolve" => REVOLVE_PARAMS,
         "loft" => LOFT_PARAMS,
         "patch" => PATCH_PARAMS,
+        "height_field" => HEIGHT_FIELD_PARAMS,
         _ => MESH_PARAMS,
     }
 }
@@ -181,7 +197,7 @@ fn mesh_id(b: &Rc<Block>, with_transforms: bool, cache: &mut MeshCache) -> u32 {
 
 fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
     let params = mesh_params(&b.kind);
-    let mut k = vec![1000 + ["mesh", "sweep", "revolve", "loft", "patch"].iter().position(|m| *m == b.kind).unwrap_or(0) as u64];
+    let mut k = vec![1000 + ["mesh", "sweep", "revolve", "loft", "patch", "height_field"].iter().position(|m| *m == b.kind).unwrap_or(0) as u64];
     for it in &b.items {
         let tag = match params.iter().position(|p| *p == it.key) {
             Some(i) => i as u64,
@@ -229,6 +245,7 @@ fn geometry_of(b: &Block) -> Result<Geom, Error> {
         "revolve" => revolve_geometry(b),
         "loft" => loft_geometry(b),
         "patch" => patch_geometry(b),
+        "height_field" => height_field_geometry(b),
         _ => mesh_geometry(b),
     }
 }
@@ -814,6 +831,171 @@ fn patch_geometry(b: &Block) -> Result<Geom, Error> {
     Ok(g)
 }
 
+/// Heights on a grid, from 0 (low) to 1 (high), row by row: `nx` columns
+/// along x, `nz` rows along z.
+struct Heights {
+    nx: usize,
+    nz: usize,
+    h: Vec<f64>,
+    /// Exact slopes (d/dx, d/dz, per unit of `h`, in the field's meters),
+    /// when a function gives them; otherwise normals come from neighbors.
+    slopes: Option<Vec<(f64, f64)>>,
+}
+
+/// Most vertices along a side: 2049 × 2049 is 8 million triangles.
+const MAX_FIELD_SIDE: usize = 2049;
+
+/// A greyscale image's brightness, 0 to 1 (16-bit PNGs keep their
+/// precision). Values are read as they are stored: no sRGB decoding,
+/// as height maps hold heights, not colors.
+fn image_heights(it: &Item) -> Result<Heights, Error> {
+    let name = as_str(it)?;
+    let path = SCENE_DIR.with(|d| d.borrow().join(&name));
+    let img = image::open(&path).map_err(|e| {
+        let msg = match &e {
+            image::ImageError::IoError(io) if io.kind() == std::io::ErrorKind::NotFound => format!("can't find the image `{}`", path.display()),
+            e => format!("can't read the image `{}`: {e}", path.display()),
+        };
+        Error::new(it.span, msg).hint("image paths are relative to the scene file; height fields read PNG (8 or 16 bits, grey or color)")
+    })?;
+    let (nx, nz) = (img.width() as usize, img.height() as usize);
+    if nx < 2 || nz < 2 {
+        return Err(Error::new(it.span, format!("`{name}` is {nx}×{nz} pixels; a height field needs at least 2×2")));
+    }
+    if nx > MAX_FIELD_SIDE || nz > MAX_FIELD_SIDE {
+        return Err(Error::new(it.span, format!("`{name}` is {nx}×{nz} pixels, more than a height field takes ({MAX_FIELD_SIDE} on a side)"))
+            .hint("scale the image down; a vertex per pixel makes two triangles per pixel"));
+    }
+    let h = img.to_luma16().into_raw().into_iter().map(|v| v as f64 / 65535.0).collect();
+    Ok(Heights { nx, nz, h, slopes: None })
+}
+
+/// Heights from a function of the point <x, 0, z> (in the field's own
+/// meters), clamped to 0..1 like an image's brightness.
+fn function_heights(it: &Item, size: DVec3, res: usize) -> Result<Heights, Error> {
+    let f = match &it.value {
+        Value::Func(f) => trace::compile(f, it.span, Returns::Number, "a height field function")?,
+        v => {
+            return Err(Error::new(it.span, format!("`function` needs a function, got a {}", v.type_name()))
+                .hint("`fn hills(p) = 0.5 + 0.5 * fbm(p * 0.1, 5)` then `function hills`"))
+        }
+    };
+    // `res` cells along the longer side, as square as the size allows
+    let long = size.x.max(size.z);
+    let nx = ((res as f64 * size.x / long).round() as usize).max(1) + 1;
+    let nz = ((res as f64 * size.z / long).round() as usize).max(1) + 1;
+    use crate::func::Dual;
+    use rayon::prelude::*;
+    let vals: Vec<(f64, (f64, f64))> = (0..nx * nz)
+        .into_par_iter()
+        .map(|i| {
+            let (x, z) = field_xz(i % nx, i / nx, nx, nz, size);
+            let d = f.eval([Dual::var(x, 0), Dual { v: 0.0, g: DVec3::ZERO }, Dual::var(z, 2)]);
+            if !d.v.is_finite() {
+                (0.0, (0.0, 0.0))
+            } else if d.v <= 0.0 || d.v >= 1.0 {
+                (d.v.clamp(0.0, 1.0), (0.0, 0.0))
+            } else {
+                (d.v, (d.g.x, d.g.z))
+            }
+        })
+        .collect();
+    let (h, slopes) = vals.into_iter().unzip();
+    Ok(Heights { nx, nz, h, slopes: Some(slopes) })
+}
+
+/// Where grid point (i, k) lies: x from -size.x/2 to size.x/2 left to right,
+/// z from -size.z/2 to size.z/2 top row to bottom row.
+fn field_xz(i: usize, k: usize, nx: usize, nz: usize, size: DVec3) -> (f64, f64) {
+    ((i as f64 / (nx - 1) as f64 - 0.5) * size.x, (k as f64 / (nz - 1) as f64 - 0.5) * size.z)
+}
+
+/// A height field: a grid of heights (from an image or a function) as a
+/// surface of triangles over `size.x` × `size.z`, centered on the origin,
+/// from y = 0 (black, 0) to y = size.y (white, 1).
+fn height_field_geometry(b: &Block) -> Result<Geom, Error> {
+    let get = |k: &str| b.items.iter().rev().find(|i| i.key == k);
+    let size = match get("size") {
+        Some(it) => {
+            let s = as_vec(it)?;
+            if s.x <= 0.0 || s.z <= 0.0 || s.y < 0.0 {
+                return Err(Error::new(it.span, format!("`size` must be positive across (x and z) and not negative in height (y), got <{}, {}, {}>", s.x, s.y, s.z)));
+            }
+            s
+        }
+        None => {
+            return Err(Error::new(b.span, "`height_field` needs a `size`: <width, height, depth> in meters")
+                .hint("`size <100, 12, 100>`: 100 m square, white is 12 m high"))
+        }
+    };
+    let smooth = match get("smooth") {
+        Some(it) => match &it.value {
+            Value::Bool(v) => *v,
+            v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
+        },
+        None => true,
+    };
+    let field = match (get("image"), get("function")) {
+        (Some(_), Some(f)) => {
+            return Err(Error::new(f.span, "a height field takes its heights from an `image` or a `function`, not both"))
+        }
+        (Some(img), None) => {
+            if let Some(r) = get("resolution") {
+                return Err(Error::new(r.span, "`resolution` is for function height fields; an image has a vertex per pixel")
+                    .hint("scale the image itself to change the detail"));
+            }
+            image_heights(img)?
+        }
+        (None, Some(f)) => {
+            let res = get("resolution").map(|it| count(it, 1.0, (MAX_FIELD_SIDE - 1) as f64)).transpose()?.unwrap_or(256);
+            function_heights(f, size, res)?
+        }
+        (None, None) => {
+            return Err(Error::new(b.span, "`height_field` needs its heights: an `image` or a `function`")
+                .hint("`image \"terrain.png\"` (a greyscale PNG), or `function hills` with `fn hills(p) = ...` returning 0 to 1"))
+        }
+    };
+    let Heights { nx, nz, h, slopes } = field;
+    let mut g = Geom::default();
+    let (dx, dz) = (size.x / (nx - 1) as f64, size.z / (nz - 1) as f64);
+    for k in 0..nz {
+        for i in 0..nx {
+            let (x, z) = field_xz(i, k, nx, nz, size);
+            g.positions.push(DVec3::new(x, h[k * nx + i] * size.y, z));
+            if smooth {
+                let (sx, sz) = match &slopes {
+                    Some(s) => s[k * nx + i],
+                    None => {
+                        // central differences (one-sided at the borders)
+                        let at = |i: usize, k: usize| h[k * nx + i];
+                        let (i0, i1) = (i.saturating_sub(1), (i + 1).min(nx - 1));
+                        let (k0, k1) = (k.saturating_sub(1), (k + 1).min(nz - 1));
+                        ((at(i1, k) - at(i0, k)) / ((i1 - i0) as f64 * dx), (at(i, k1) - at(i, k0)) / ((k1 - k0) as f64 * dz))
+                    }
+                };
+                g.normals.push(DVec3::new(-sx * size.y, 1.0, -sz * size.y).normalize());
+            }
+        }
+    }
+    let w = nx as u32;
+    for k in 0..nz as u32 - 1 {
+        for i in 0..w - 1 {
+            let (a, bb, c, d) = (k * w + i, k * w + i + 1, (k + 1) * w + i + 1, (k + 1) * w + i);
+            // counter-clockwise seen from above (+y): a → d → c, a → c → b;
+            // split along the diagonal that follows the surface better
+            let (ha, hb, hc, hd) = (h[a as usize], h[bb as usize], h[c as usize], h[d as usize]);
+            if (ha - hc).abs() <= (hb - hd).abs() {
+                g.tris.push([a, d, c]);
+                g.tris.push([a, c, bb]);
+            } else {
+                g.tris.push([a, d, bb]);
+                g.tris.push([bb, d, c]);
+            }
+        }
+    }
+    Ok(g)
+}
+
 /// Build a mesh block's geometry in its own space (its transforms not
 /// applied), with the meshes inside it merged in.
 fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
@@ -852,7 +1034,7 @@ fn mesh_geometry(b: &Block) -> Result<Geom, Error> {
                     v => return Err(Error::new(it.span, format!("`smooth` must be true or false, got a {}", v.type_name()))),
                 }
             }
-            "mesh" | "sweep" | "revolve" | "loft" | "patch" => match &it.value {
+            "mesh" | "sweep" | "revolve" | "loft" | "patch" | "height_field" => match &it.value {
                 Value::Block(c) if is_mesh_kind(&c.kind) => children.push(c.clone()),
                 _ => return Err(Error::new(it.span, format!("`{}` inside `mesh` must be a block", it.key))),
             },
@@ -1727,7 +1909,7 @@ impl Lowerer {
             "torus" => &["center", "normal", "major", "minor"],
             "blob" => &["reach", "sphere", "cylinder"],
             "isosurface" => &["function", "threshold", "min", "max", "center", "size"],
-            "mesh" | "sweep" | "revolve" | "loft" | "patch" => mesh_params(&b.kind),
+            "mesh" | "sweep" | "revolve" | "loft" | "patch" | "height_field" => mesh_params(&b.kind),
             _ => &[],
         };
         let mut allowed: Vec<&str> = params.to_vec();

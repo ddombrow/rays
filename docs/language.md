@@ -577,6 +577,41 @@ A patch is a mesh too: put many inside one `mesh` (with one material) to
 make an object you can copy cheaply. It is a surface, not a solid, so it
 doesn't belong in CSG.
 
+### Terrain: `height_field`
+
+A **height field** is a landscape: a grid of heights over a rectangle,
+read from a greyscale image (POV-Ray's `height_field`) or from a function.
+It covers `size.x` × `size.z` meters, centered on the origin, and rises
+from y = 0 (black, or 0) to y = `size.y` (white, or 1).
+
+```
+// from an image: 16-bit greyscale PNGs give smooth slopes
+height_field { image "valley.png"  size <200, 30, 200>  material { color #6b7a4a } }
+
+// from a function of <x, 0, z> (meters, the field's own space), 0 to 1
+fn hills(p) = 0.4 + 0.6 * fbm(p * 0.02, 6)
+height_field { function hills  size <200, 30, 200>  resolution 512 }
+```
+
+| property | |
+|---|---|
+| `image "file.png"` | the heights: brightness, 0 (black) to 1 (white), read as stored (no sRGB decoding). Path relative to the scene file. One vertex per pixel, at most 2049 on a side |
+| `function f` | the heights from `fn f(p)`, at p = <x, 0, z>; values are clamped to 0..1 |
+| `size <x, y, z>` | width, height of white, depth, in meters (required) |
+| `resolution` | function fields: grid cells along the longer side (default 256, up to 2048) |
+| `smooth` | shade with smooth normals (default `true`): exact slopes for functions, neighboring pixels for images |
+
+- The image lies as if seen from above with -z up: its left edge at -x,
+  its top edge at -z. With the usual camera (looking toward +z) its top
+  is nearest; `rotate <0, 180, 0>` turns it to the far side.
+- It is a surface (open underneath), not a solid: keep it out of CSG.
+  Water is a separate `box` or `plane` with `transmission`.
+- Material functions get world positions, so color by height (`p.y`) for
+  snow lines and shores, or by slope with the same function's `fbm`.
+- It is a mesh, so it renders on the GPU and exports to USD as one.
+  `examples/terrain.ray` has both kinds: a valley from a function and an
+  island from `maps/island.png`.
+
 ## Materials
 
 ```

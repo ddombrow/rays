@@ -1,0 +1,58 @@
+// A mountain lake: the valley is a height field from a function, the
+// island in the lake one from a 16-bit greyscale image (maps/island.png).
+// Grass, rock on the steep slopes and snow up high come from material
+// functions of the position and the terrain's own slope.
+
+settings { width 1280  height 720  samples 128 }
+
+camera {
+  position <30, 16, -170>
+  look_at  <-10, 30, 60>
+  fov 55
+}
+
+sky { zenith #3d6aa8  horizon #d9e2ea  ground #4a4a40 }
+sun { elevation 24  azimuth -150  strength 4  angle 1  color #fff0dc }
+
+// ---------------------------------------------------------------- valley
+// 800 m square, up to 240 m: a winding valley floor, mountains either
+// side and across its far end
+let top = 240
+fn wind(p) = p.x + 25 * sin(p.z * 0.012)
+fn valley(p) = max(smoothstep(30, 220, abs(wind(p))), smoothstep(120, 380, p.z))
+fn peaks(p) = 0.5 + 0.5 * fbm(p * 0.007, 7)
+fn hills(p) = 0.02 + valley(p) * (0.15 + 0.8 * peaks(p) * peaks(p)) + 0.012 * fbm(p * 0.03, 4)
+
+// slope from the height function itself (rise per meter)
+fn slope(p) = length(<hills(p + <1, 0, 0>) - hills(p), 0, hills(p + <0, 0, 1>) - hills(p)>) * top
+fn rocky(p) = smoothstep(0.55, 0.9, slope(p) + 0.3 * fbm(p * 0.05, 3))
+fn snowy(p) = smoothstep(85, 95, p.y + 15 * fbm(p * 0.02, 4)) * (1 - smoothstep(1.1, 1.6, slope(p)))
+fn grass(p) = mix(#3e5426, #6f7442, 0.5 + 0.5 * fbm(p * 0.04, 4))
+fn rock(p) = mix(#5d574f, #8f877a, 0.5 + 0.5 * fbm(p * 0.1, 4))
+fn shore(p) = smoothstep(10.2, 11.5, p.y)
+fn ground(p) = mix(mix(#8a7a5c, mix(grass(p), rock(p), rocky(p)), shore(p)), #f4f6fa, snowy(p))
+fn ground_rough(p) = mix(0.9, 0.5, snowy(p))
+
+height_field {
+  function hills
+  size <800, top, 800>
+  resolution 768
+  material { color ground  roughness ground_rough }
+}
+
+// ---------------------------------------------------------------- island
+// from an image: black is the lake bed, white 18 m up
+height_field {
+  image "maps/island.png"
+  size <60, 18, 60>
+  translate <-15, 0, -60>
+  material { color ground  roughness 0.9 }
+}
+
+// ---------------------------------------------------------------- lake
+// clear water 10.5 m up, its surface rippled
+fn ripples(p) = 0.02 * fbm(<p.x, 0, p.z * 3> * 0.4, 3)
+box {
+  min <-400, 0, -400>  max <400, 10.5, 400>
+  material { color #2c5a5a  transmission 1  ior 1.33  roughness 0.02  bump ripples }
+}

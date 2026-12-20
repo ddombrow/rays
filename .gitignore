@@ -1,4 +1,5 @@
 target/
-*.png
-!docs/**/*.png
 third_party/
+# renders land next to their scenes (scene.png, scene.view.png); input
+# images live in subfolders such as examples/maps/
+/examples/*.png

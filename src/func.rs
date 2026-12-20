@@ -373,7 +373,7 @@ pub struct Dual {
 }
 
 impl Dual {
-    fn var(v: f64, axis: usize) -> Dual {
+    pub fn var(v: f64, axis: usize) -> Dual {
         let mut g = DVec3::ZERO;
         g[axis] = 1.0;
         Dual { v, g }
