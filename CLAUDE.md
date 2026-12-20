@@ -76,7 +76,8 @@ the result and iterate.
   Cycles' standalone binary (`~/code/cycles`), which needs
   `scripts/cycles-usd-instancing.patch` to expand instances.
   Function colors and bump become native Cycles node graphs (`cycles_func`:
-  one `cycles_math` per op, Geometry position, `noise` → Noise Texture;
+  one `cycles_math` per op, Geometry position, `noise` → Noise Texture,
+  `cell` → White Noise, `worley*` → Voronoi (ported in `func::cellular`);
   colors get the clamp + sRGB→linear appended as ops by `linear_color`),
   so Cycles computes exactly what rays does. Hydra names node inputs by
   socket identifiers (`math_type`, `use_normalize`, `fac`, `r`), not UI
@@ -177,7 +178,7 @@ lighting and materials before calling a scene done.
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Next for materials (chosen by studying IRTC entries): cell patterns (per-brick hash, Worley), then height fields, images and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Cell patterns (`cell`, `worley`, `worley_edge`, `worley_id`; `examples/cells.ray`). Next for materials (chosen by studying IRTC entries): height fields, images and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
 3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
    content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.

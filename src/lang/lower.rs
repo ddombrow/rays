@@ -917,6 +917,7 @@ impl MaterialKey {
                 match op {
                     crate::func::Op::Const(c) => num(k, *c),
                     crate::func::Op::Powi(_, n) => k.push(KeyPart::Bits(*n as u64)),
+                    crate::func::Op::Cellular(kind, ..) => k.push(KeyPart::Bits(*kind as u64)),
                     _ => {}
                 }
                 k.extend(op.args().iter().map(|&a| KeyPart::Bits(a as u64)));

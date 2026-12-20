@@ -127,7 +127,7 @@ pub const BLOCK_KINDS: &[&str] = &[
 pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
-    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "select", "step", "trace",
+    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "cell", "worley", "worley_edge", "worley_id", "select", "step", "trace",
     "spline", "at", "tangent",
 ];
 
@@ -837,6 +837,13 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
             match &a[0] {
                 Value::Vec(p) => Value::Num(crate::func::noise(*p).0),
                 _ => return Err(Error::new(span, "`noise` takes a point <x, y, z>").hint("e.g. `noise(p * 4)`")),
+            }
+        }
+        "cell" | "worley" | "worley_edge" | "worley_id" => {
+            arity(1)?;
+            match &a[0] {
+                Value::Vec(p) => Value::Num(crate::func::cellular(trace::cellular_kind(name), *p).0),
+                _ => return Err(Error::new(span, format!("`{name}` takes a point <x, y, z>")).hint(format!("e.g. `{name}(p * 4)`"))),
             }
         }
         "fbm" => {

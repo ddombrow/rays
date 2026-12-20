@@ -489,6 +489,48 @@ fn cycles_func(l: &mut Layer, prefix: &str, f: &Func) -> Vec<In> {
                 l.attr(&p, "outputs:fac", "float", Value::None);
                 In::Link(format!("{p}.outputs:fac"))
             }
+            Cellular(kind, a, b, c) => {
+                use crate::func::Cellular as C;
+                let mut args = [r(a), r(b), r(c)];
+                if kind == C::Cell {
+                    // White Noise of the floored point
+                    for v in &mut args {
+                        *v = math(l, prefix, &mut n, "floor", std::slice::from_ref(v));
+                    }
+                }
+                let v = node(l, prefix, &mut n, "cycles_combine_xyz");
+                for (name, a) in ["x", "y", "z"].iter().zip(args) {
+                    input(l, &v, &format!("inputs:{name}"), a);
+                }
+                l.attr(&v, "outputs:vector", "vector3f", Value::None);
+                let vector = format!("{v}.outputs:vector");
+                if kind == C::Cell {
+                    let w = node(l, prefix, &mut n, "cycles_white_noise_texture");
+                    l.connect(&w, "inputs:vector", "vector3f", &vector);
+                    l.attr(&w, "outputs:value", "float", Value::None);
+                    In::Link(format!("{w}.outputs:value"))
+                } else {
+                    // Voronoi at scale 1, as rays' cells are unit cubes
+                    let vo = node(l, prefix, &mut n, "cycles_voronoi_texture");
+                    l.connect(&vo, "inputs:vector", "vector3f", &vector);
+                    l.attr(&vo, "inputs:scale", "float", Value::Float(1.0));
+                    l.attr(&vo, "inputs:detail", "float", Value::Float(0.0));
+                    l.attr(&vo, "inputs:randomness", "float", Value::Float(1.0));
+                    let feature = if kind == C::WorleyEdge { "distance_to_edge" } else { "f1" };
+                    l.attr(&vo, "inputs:feature", "token", Value::Token(feature.into()));
+                    l.attr(&vo, "inputs:metric", "token", Value::Token("euclidean".into()));
+                    if kind == C::WorleyId {
+                        l.attr(&vo, "outputs:color", "color3f", Value::None);
+                        let sep = node(l, prefix, &mut n, "cycles_separate_color");
+                        l.connect(&sep, "inputs:color", "color3f", &format!("{vo}.outputs:color"));
+                        l.attr(&sep, "outputs:r", "float", Value::None);
+                        In::Link(format!("{sep}.outputs:r"))
+                    } else {
+                        l.attr(&vo, "outputs:distance", "float", Value::None);
+                        In::Link(format!("{vo}.outputs:distance"))
+                    }
+                }
+            }
         };
         regs.push(v);
     }
@@ -923,6 +965,19 @@ mod tests {
         // inlined into the outer one
         assert_eq!(text.matches("cycles_mix_closure").count(), 3);
         for want in ["TopCyclesMix", "BaseCyclesBsdf", "TopTopCyclesBsdf", "inputs:closure2.connect", "inputs:fac.connect", "outputs:cycles:surface.connect = </World/Looks/mat_"] {
+            assert!(text.contains(want), "no {want} in the layer");
+        }
+    }
+
+    #[test]
+    fn cell_patterns_are_cycles_textures() {
+        let text = export_text(
+            "camera { position <0,1,-3>  look_at <0,0,0> }
+            fn c(p) = rgb(cell(p * 4), worley(p * 3), worley_id(p))
+            fn h(p) = 0.002 * worley_edge(p * 8)
+            plane { material { color c  bump h } }",
+        );
+        for want in ["cycles_white_noise_texture", "cycles_voronoi_texture", "\"distance_to_edge\"", "\"f1\"", "cycles_separate_color", "inputs:scale = 1"] {
             assert!(text.contains(want), "no {want} in the layer");
         }
     }

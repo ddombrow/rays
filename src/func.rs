@@ -63,6 +63,25 @@ pub enum Op {
     Ln(u32),
     /// Cycles' signed Perlin noise (about [-1, 1]) at (a, b, c).
     Noise(u32, u32, u32),
+    /// A cell pattern at (a, b, c): Cycles' White Noise on the unit cell, or
+    /// its Voronoi texture.
+    Cellular(Cellular, u32, u32, u32),
+}
+
+/// The cell patterns, each a port of a Cycles texture so exports match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Cellular {
+    /// A random number in [0, 1] per unit cube (`floor` of the point):
+    /// White Noise of the floored point.
+    Cell,
+    /// Distance to the nearest of points scattered one per unit cube:
+    /// Voronoi F1, Euclidean, randomness 1.
+    Worley,
+    /// Distance to the nearest border between those points' cells:
+    /// Voronoi "distance to edge".
+    WorleyEdge,
+    /// A random number in [0, 1] per Voronoi cell: the red of its color.
+    WorleyId,
 }
 
 impl Op {
@@ -73,7 +92,7 @@ impl Op {
             Const(_) | X | Y | Z => SmallVec::new(),
             Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Rem(a, b) | Pow(a, b) | Atan2(a, b) | Min(a, b)
             | Max(a, b) | Lt(a, b) | Le(a, b) | Eq(a, b) => SmallVec::from_slice(&[a, b]),
-            Select(a, b, c) | Noise(a, b, c) => SmallVec::from_slice(&[a, b, c]),
+            Select(a, b, c) | Noise(a, b, c) | Cellular(_, a, b, c) => SmallVec::from_slice(&[a, b, c]),
             Powi(a, _) | Neg(a) | Sin(a) | Cos(a) | Tan(a) | Asin(a) | Acos(a) | Atan(a) | Sqrt(a) | Abs(a)
             | Floor(a) | Ceil(a) | Round(a) | Exp(a) | Ln(a) => SmallVec::from_slice(&[a]),
         }
@@ -98,6 +117,7 @@ impl Op {
             Eq(a, b) => Eq(f(a), f(b)),
             Select(a, b, c) => Select(f(a), f(b), f(c)),
             Noise(a, b, c) => Noise(f(a), f(b), f(c)),
+            Cellular(k, a, b, c) => Cellular(k, f(a), f(b), f(c)),
             Powi(a, n) => Powi(f(a), n),
             Neg(a) => Neg(f(a)),
             Sin(a) => Sin(f(a)),
@@ -157,6 +177,7 @@ pub trait Arith: Copy {
     fn exp(self) -> Self;
     fn ln(self) -> Self;
     fn noise(x: Self, y: Self, z: Self) -> Self;
+    fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self;
 }
 
 /// Apply one op to already-computed registers.
@@ -198,6 +219,7 @@ pub fn apply<T: Arith>(op: &Op, r: &[T], p: [T; 3]) -> T {
         Exp(a) => g(a).exp(),
         Ln(a) => g(a).ln(),
         Noise(a, b, c) => T::noise(g(a), g(b), g(c)),
+        Cellular(k, a, b, c) => T::cellular(k, g(a), g(b), g(c)),
     }
 }
 
@@ -336,6 +358,9 @@ impl Arith for f64 {
     fn noise(x: Self, y: Self, z: Self) -> Self {
         noise(DVec3::new(x, y, z)).0
     }
+    fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
+        cellular(kind, DVec3::new(x, y, z)).0
+    }
 }
 
 // ---------------------------------------------------------------- Dual
@@ -461,6 +486,10 @@ impl Arith for Dual {
     }
     fn noise(x: Self, y: Self, z: Self) -> Self {
         let (v, d) = noise(DVec3::new(x.v, y.v, z.v));
+        Dual { v, g: x.g * d.x + y.g * d.y + z.g * d.z }
+    }
+    fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
+        let (v, d) = cellular(kind, DVec3::new(x.v, y.v, z.v));
         Dual { v, g: x.g * d.x + y.g * d.y + z.g * d.z }
     }
 }
@@ -716,6 +745,33 @@ impl Arith for Interval {
         let v = noise(0.5 * (lo + hi)).0;
         Interval { lo: (v - r).max(-NOISE_MAX), hi: (v + r).min(NOISE_MAX) }
     }
+    fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
+        let lo = DVec3::new(x.lo, y.lo, z.lo);
+        let hi = DVec3::new(x.hi, y.hi, z.hi);
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Interval { lo: 0.0, hi: if kind == Cellular::Worley { 3.0 } else { 1.0 } };
+        }
+        let mid = 0.5 * (lo + hi);
+        match kind {
+            // constant inside a cell (as Cycles sees it, in f32)
+            Cellular::Cell => {
+                let cell = |v: DVec3| (v.as_vec3().floor()).as_dvec3();
+                if cell(lo) == cell(hi) {
+                    Interval::point(cellular(kind, mid).0)
+                } else {
+                    Interval { lo: 0.0, hi: 1.0 }
+                }
+            }
+            Cellular::WorleyId => Interval { lo: 0.0, hi: 1.0 },
+            // distances to a set of points, or to cell borders, change no
+            // faster than the point moves (slope ≤ 1; 1.5 for slack)
+            Cellular::Worley | Cellular::WorleyEdge => {
+                let r = 0.5 * (hi - lo).length() * 1.5;
+                let v = cellular(kind, mid).0;
+                Interval { lo: (v - r).max(0.0), hi: v + r }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- noise
@@ -807,6 +863,83 @@ pub fn noise(p: DVec3) -> (f64, DVec3) {
     (v * NOISE_SCALE, g * NOISE_SCALE)
 }
 
+// ------------------------------------------------------------ cellular
+// Ports of Cycles' White Noise and Voronoi textures (`kernel/svm/voronoi.h`,
+// Apache-2.0, Blender Foundation; distance to edge after Inigo Quilez, MIT;
+// hashes from `util/hash.h`), in f32 like Cycles, so exports match.
+
+/// `hash_pcg3d_i` → `hash_int3_to_float3`: three numbers in [0, 1].
+fn hash_int3_to_float3(k: [i32; 3]) -> DVec3 {
+    let m = |v: i32| v.wrapping_mul(1664525).wrapping_add(1013904223);
+    let [mut x, mut y, mut z] = k.map(m);
+    x = x.wrapping_add(y.wrapping_mul(z));
+    y = y.wrapping_add(z.wrapping_mul(x));
+    z = z.wrapping_add(x.wrapping_mul(y));
+    x ^= x >> 16;
+    y ^= y >> 16;
+    z ^= z >> 16;
+    x = x.wrapping_add(y.wrapping_mul(z));
+    y = y.wrapping_add(z.wrapping_mul(x));
+    z = z.wrapping_add(x.wrapping_mul(y));
+    let f = |v: i32| ((v & 0x7FFF_FFFF) as f32 * (1.0 / 0x7FFF_FFFF as f32)) as f64;
+    DVec3::new(f(x), f(y), f(z))
+}
+
+/// A cell pattern's value at `p`, with its gradient.
+pub fn cellular(kind: Cellular, p: DVec3) -> (f64, DVec3) {
+    let p32 = p.as_vec3();
+    let cell_f = p32.floor();
+    if kind == Cellular::Cell {
+        // White Noise (`hash_float3_to_float`) of the floored point
+        let h = hash3(cell_f.x.to_bits(), cell_f.y.to_bits(), cell_f.z.to_bits());
+        return ((h as f32 * (1.0 / u32::MAX as f32)) as f64, DVec3::ZERO);
+    }
+    let local = (p32 - cell_f).as_dvec3();
+    let cell = [cell_f.x as i32, cell_f.y as i32, cell_f.z as i32];
+    // the 27 nearby feature points, relative to `local`'s cell
+    let point = |i: i32, j: i32, k: i32| {
+        let h = hash_int3_to_float3([cell[0].wrapping_add(i), cell[1].wrapping_add(j), cell[2].wrapping_add(k)]);
+        DVec3::new(i as f64, j as f64, k as f64) + h
+    };
+    let offsets = (-1..=1).flat_map(|k| (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (i, j, k))));
+    let (mut best, mut target, mut target_off) = (f64::MAX, DVec3::ZERO, (0, 0, 0));
+    for (i, j, k) in offsets.clone() {
+        let q = point(i, j, k);
+        let d2 = (q - local).length_squared();
+        if d2 < best {
+            (best, target, target_off) = (d2, q, (i, j, k));
+        }
+    }
+    match kind {
+        Cellular::Worley => {
+            let d = target - local;
+            let len = d.length();
+            (len, if len > 0.0 { -d / len } else { DVec3::ZERO })
+        }
+        Cellular::WorleyId => {
+            let (i, j, k) = target_off;
+            (hash_int3_to_float3([cell[0].wrapping_add(i), cell[1].wrapping_add(j), cell[2].wrapping_add(k)]).x, DVec3::ZERO)
+        }
+        Cellular::WorleyEdge => {
+            let closest = target - local;
+            let (mut min, mut grad) = (f64::MAX, DVec3::ZERO);
+            for (i, j, k) in offsets {
+                let v = point(i, j, k) - local;
+                let perp = v - closest;
+                if perp.length_squared() > 0.0001 {
+                    let n = perp.normalize();
+                    let d = ((closest + v) * 0.5).dot(n);
+                    if d < min {
+                        (min, grad) = (d, -n);
+                    }
+                }
+            }
+            (min, grad)
+        }
+        Cellular::Cell => unreachable!(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,7 +970,7 @@ mod tests {
     fn intervals_contain_samples() {
         use Op::*;
         let unary = [Neg(0), Sin(0), Cos(0), Tan(0), Asin(0), Acos(0), Atan(0), Sqrt(0), Abs(0), Floor(0), Ceil(0), Round(0), Exp(0), Ln(0), Powi(0, 2), Powi(0, 3), Powi(0, -2)];
-        let binary = [Add(0, 1), Sub(0, 1), Mul(0, 1), Div(0, 1), Rem(0, 1), Pow(0, 1), Atan2(0, 1), Min(0, 1), Max(0, 1), Lt(0, 1), Le(0, 1), Eq(0, 1), Select(0, 1, 2), Noise(0, 1, 2)];
+        let binary = [Add(0, 1), Sub(0, 1), Mul(0, 1), Div(0, 1), Rem(0, 1), Pow(0, 1), Atan2(0, 1), Min(0, 1), Max(0, 1), Lt(0, 1), Le(0, 1), Eq(0, 1), Select(0, 1, 2), Noise(0, 1, 2), Cellular(self::Cellular::Cell, 0, 1, 2), Cellular(self::Cellular::Worley, 0, 1, 2), Cellular(self::Cellular::WorleyEdge, 0, 1, 2), Cellular(self::Cellular::WorleyId, 0, 1, 2)];
         let mut rng = 1u64;
         let mut rand = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -927,6 +1060,41 @@ mod tests {
         }
         eprintln!("noise bound over all lattices: {sup}");
         assert!(sup * 1.01 < NOISE_MAX, "{sup}");
+    }
+
+    /// Cell patterns: `cell` is constant in a unit cube and differs between
+    /// cubes; Worley distances have the gradients their values change by.
+    #[test]
+    fn cellular_patterns() {
+        let c = |p: DVec3| cellular(Cellular::Cell, p).0;
+        assert_eq!(c(DVec3::new(0.1, 0.2, 0.3)), c(DVec3::new(0.9, 0.7, 0.05)));
+        assert_ne!(c(DVec3::new(0.1, 0.2, 0.3)), c(DVec3::new(1.1, 0.2, 0.3)));
+        let mut seen = [false; 10];
+        for i in 0..2000 {
+            let p = DVec3::new((i as f64 * 0.37) % 20.0, (i % 7) as f64 * 1.3, (i % 11) as f64 * -0.9);
+            for kind in [Cellular::Cell, Cellular::WorleyId] {
+                let v = cellular(kind, p).0;
+                assert!((0.0..=1.0).contains(&v));
+                seen[((v * 10.0) as usize).min(9)] = true;
+            }
+            let (f1, edge) = (cellular(Cellular::Worley, p).0, cellular(Cellular::WorleyEdge, p).0);
+            assert!((0.0..1.8).contains(&f1) && (-1e-9..1.0).contains(&edge), "{f1} {edge}");
+            // gradients, where the nearest point doesn't change nearby (the
+            // patterns work in f32, like Cycles: steps far above its precision)
+            let h = 1e-3;
+            // (min of distances: the slope may kink, so one side must match)
+            for kind in [Cellular::Worley, Cellular::WorleyEdge] {
+                let (v, g) = cellular(kind, p);
+                for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+                    let fwd = (cellular(kind, p + axis * h).0 - v) / h;
+                    let bwd = (v - cellular(kind, p - axis * h).0) / h;
+                    let want = g.dot(axis);
+                    let ok = (fwd - want).abs() < 0.02 || (bwd - want).abs() < 0.02 || fwd.abs().max(bwd.abs()) > 3.0;
+                    assert!(ok, "{kind:?} at {p} along {axis}: {want} vs {fwd} / {bwd}");
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "cell values should spread over [0, 1]");
     }
 
     #[test]

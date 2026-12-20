@@ -370,6 +370,11 @@ pub fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
             let p = point_arg(&a[0], span, name)?;
             vec![push(Op::Noise(p[0], p[1], p[2]))]
         }
+        "cell" | "worley" | "worley_edge" | "worley_id" => {
+            arity(1)?;
+            let p = point_arg(&a[0], span, name)?;
+            vec![push(Op::Cellular(cellular_kind(name), p[0], p[1], p[2]))]
+        }
         "fbm" => {
             arity(2)?;
             let p = point_arg(&a[0], span, name)?;
@@ -386,10 +391,21 @@ pub fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
         }
         _ => {
             return Err(Error::new(span, format!("`{name}` can't take a value that depends on the point"))
-                .hint("runtime functions can use arithmetic, comparisons, the math functions, mix, clamp, smoothstep, step, select, noise and fbm"))
+                .hint("runtime functions can use arithmetic, comparisons, the math functions, mix, clamp, smoothstep, step, select, noise, fbm and the cell patterns"))
         }
     };
     Ok(value(&out))
+}
+
+/// The cell pattern a built-in's name stands for.
+pub fn cellular_kind(name: &str) -> crate::func::Cellular {
+    use crate::func::Cellular::*;
+    match name {
+        "cell" => Cell,
+        "worley" => Worley,
+        "worley_edge" => WorleyEdge,
+        _ => WorleyId,
+    }
 }
 
 fn as_scalar_const(v: &Value) -> Option<f64> {

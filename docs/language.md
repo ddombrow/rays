@@ -134,6 +134,10 @@ is a property whose value starts with parentheses.
 | `checker(a, b, size)` | checker pattern for a material `color` |
 | `noise(p)` | smooth gradient noise of a point, about [-1, 1] (0 on whole-number points). It is Cycles' Perlin noise (its Noise Texture with detail 0, not normalized), so exported scenes render the same pattern |
 | `fbm(p, octaves)` | fractal noise: `octaves` (1–12) layers of `noise`, each twice as fine and half as strong, about [-1, 1] |
+| `cell(p)` | a random number in [0, 1], the same everywhere in a unit cube (between whole numbers): one per tile or brick, as `cell(<column, row, 0>)`. Cycles' White Noise of `floor(p)` |
+| `worley(p)` | Worley (cellular) noise: the distance from `p` to the nearest of points scattered one per unit cube, 0 at the points, up to about 1.5. Cycles' Voronoi Texture (F1, scale 1) |
+| `worley_edge(p)` | distance from `p` to the nearest border between those points' cells: 0 on the borders. Stones, cobbles, cracks, scales: `smoothstep(0, 0.1, worley_edge(p))` is 0 in the joints and 1 inside |
+| `worley_id(p)` | a random number in [0, 1] per Worley cell: a shade per stone (the red of the Voronoi Texture's color) |
 | `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
 | `step(edge, x)` | 0 if `x < edge`, else 1 |
 | `trace(shape, from, dir)` | where a ray first hits a shape (see below) |
@@ -666,7 +670,7 @@ box { material { color steel  metallic bare  roughness pitted } }
 
 // lit windows: a grid of panes, some on and some off
 fn pane(p) = step(0.15, (p.x * 2) % 1) * step(0.2, (p.y * 1.5) % 1)
-fn lit(p) = step(0.2, noise(<floor(p.x * 2) + 0.5, floor(p.y * 1.5) + 0.5, 0.5>))
+fn lit(p) = step(0.6, cell(<p.x * 2, p.y * 1.5, 0>))
 fn windows(p) = mix(#000000, #ffc070, pane(p) * lit(p))
 box { size <6, 4, 0.2>  material { color #3a3a40  emission windows  emission_strength 4 } }
 ```
@@ -676,6 +680,28 @@ things are darker *and* glossier, rust is brown, rough *and* not metal.
 Previews (`rays view`, USD's preview surface) use the plain defaults for
 these properties. Glowing materials light their surroundings, but only
 through bounced light, which is noisier than a real light (see Lights).
+
+### Cell patterns
+
+`cell`, `worley`, `worley_edge` and `worley_id` cut space into cells:
+unit cubes for `cell`, Voronoi cells around scattered points for the
+Worley ones. Scale the point to choose the cell size, and flatten it
+(`<p.x, 0, p.z>`) so a floor's cells don't change with height:
+
+```
+// cobbles about 11 cm across: a shade per stone, rounded tops, sandy joints
+fn cq(p) = <p.x, 0, p.z> * 9
+fn joint(p) = 1 - smoothstep(0.02, 0.09, worley_edge(cq(p)))
+fn cobble_color(p) = mix(mix(#57524c, #a39b8d, worley_id(cq(p))), #8a7a62, joint(p))
+fn cobble_h(p) = 0.012 * sqrt(smoothstep(0, 0.3, worley_edge(cq(p))))
+box { material { color cobble_color  bump cobble_h } }
+
+// 10 cm tiles, each its own shade
+fn tile(p) = mix(#1d4f7a, #3f7fae, cell(<p.x, p.y, 0> * 10))
+```
+
+They are Cycles' own White Noise and Voronoi textures, so exports render
+the same cells. See `examples/cells.ray`.
 
 ### Layered materials
 

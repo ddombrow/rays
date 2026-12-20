@@ -321,6 +321,20 @@ fn layered_materials() {
     fails("sphere { material { base gold  top 3 } }", 1, 32, &["`top` needs a material"]);
 }
 
+#[test]
+fn cell_patterns() {
+    // usable at compile time and in runtime functions, with the same values
+    let s = ok(r#"
+        let c = cell(<2.5, 0.5, 0.5>)
+        fn tiles(p) = mix(#000000, #ffffff, cell(p * 4))
+        fn stones(p) = 0.002 * smoothstep(0, 0.1, worley_edge(p * 8)) + 0.001 * worley(p) + 0.001 * worley_id(p)
+        sphere { radius c  material { color tiles  bump stones } }
+    "#);
+    let m = s.materials.iter().find(|m| m.bump.is_some()).unwrap();
+    assert!(m.bump.as_ref().unwrap().ops.iter().any(|o| matches!(o, crate::func::Op::Cellular(crate::func::Cellular::WorleyEdge, ..))));
+    fails("let c = cell(3)", 1, 9, &["`cell` takes a point"]);
+}
+
 fn rays_noise(p: glam::DVec3) -> f64 {
     crate::func::noise(p).0
 }

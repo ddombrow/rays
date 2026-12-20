@@ -1,0 +1,58 @@
+// Cell patterns: a cobbled street, a wall of glazed tiles and cracked dry
+// mud. `worley` and `worley_edge` give the stones and the cracks their
+// shapes, `worley_id` and `cell` give every stone and tile its own shade.
+// All of them are Cycles' own textures, so exports match exactly.
+
+settings { width 1280  height 720  samples 128 }
+
+camera {
+  position <-0.3, 1.15, -0.9>
+  look_at  <0.7, 0.35, 1.9>
+  fov 55
+}
+
+sky { zenith #5a7db0  horizon #e8e4da  ground #3a3530 }
+sun { elevation 22  azimuth -125  strength 4  angle 1.5  color #ffe8cc }
+
+// ---------------------------------------------------------------- cobbles
+// stones about 11 cm across: Worley cells in the ground plane
+fn cq(p) = <p.x, 0, p.z> * 9
+// rounded tops, sunk into sandy joints
+fn cobble_h(p) = 0.012 * sqrt(smoothstep(0, 0.3, worley_edge(cq(p)))) + 0.0008 * fbm(p * 70, 3)
+fn stone(p) = mix(#57524c, #a39b8d, worley_id(cq(p))) * (0.9 + 0.1 * fbm(p * 40, 3))
+fn joint(p) = 1 - smoothstep(0.02, 0.09, worley_edge(cq(p)))
+fn cobble_color(p) = mix(stone(p), #8a7a62, joint(p))
+fn cobble_rough(p) = mix(0.55, 0.95, joint(p))
+let cobbles = material { color cobble_color  roughness cobble_rough  bump cobble_h }
+box { min <-3, -0.1, -2>  max <1.4, 0, 6>  material cobbles }
+box { min <2.2, -0.1, -2>  max <6, 0, 6>  material cobbles }
+
+// ---------------------------------------------------------------- mud
+// a strip of dried mud beside the street: big cells, thin deep cracks
+fn mq(p) = <p.x, 0, p.z> * 4
+fn crack(p) = 1 - smoothstep(0.0, 0.025, worley_edge(mq(p)))
+fn mud_h(p) = -0.006 * crack(p) + 0.002 * worley(mq(p)) + 0.0005 * fbm(p * 80, 3)
+fn mud_color(p) = mix(mix(#a88d6c, #c4ab87, worley_id(mq(p))), #4a3b2c, crack(p))
+box { min <1.4, -0.1, -2>  max <2.2, -0.01, 6>  material { color mud_color  roughness 0.95  bump mud_h } }
+
+// ---------------------------------------------------------------- tiles
+// a wall faced with 10 cm glazed tiles, each a slightly different
+// shade and very slightly tilted, in white grout
+let tw = 0.1
+fn tu(p) = p.x / tw
+fn tv(p) = p.y / tw
+fn grout(p) = min(min(tu(p) - floor(tu(p)), 1 - tu(p) + floor(tu(p))), min(tv(p) - floor(tv(p)), 1 - tv(p) + floor(tv(p))))
+fn tile_shade(p) = cell(<tu(p), tv(p), 0>)
+fn tile_color(p) = mix(mix(#1d4f7a, #3f7fae, tile_shade(p)), #dedad0, 1 - smoothstep(0.03, 0.06, grout(p)))
+fn tile_h(p) = 0.0015 * smoothstep(0.03, 0.08, grout(p)) + 0.0004 * (tile_shade(p) - 0.5) * (tu(p) - floor(tu(p)))
+fn tile_rough(p) = mix(0.08, 0.9, 1 - smoothstep(0.03, 0.06, grout(p)))
+box { min <-3, 0, 2.6>  max <6, 1.2, 2.8>  material { color tile_color  roughness tile_rough  bump tile_h } }
+// its coping: sandstone
+box { min <-3.02, 1.2, 2.58>  max <6.02, 1.26, 2.86>  material { color #c9b79a  roughness 0.85 } }
+
+// ---------------------------------------------------------------- things
+// a terracotta pot by the wall and a glass float on top of it
+let pot = material { color #b0603a  roughness 0.75 }
+cylinder { from <0.1, 0, 2.2>  to <0.1, 0.32, 2.2>  radius 0.16  material pot }
+torus { center <0.1, 0.32, 2.2>  major 0.16  minor 0.02  material pot }
+sphere { center <1.1, 1.38, 2.7>  radius 0.12  material { color #9fd4c4  transmission 1  roughness 0.02 } }

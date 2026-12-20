@@ -725,6 +725,39 @@ mod tests {
         assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
     }
 
+    /// Cell patterns: tiles from `cell`, cobbles from Worley.
+    #[test]
+    fn cell_patterns_match_the_cpu() {
+        let src = r#"
+            settings { width 96 height 64 samples 256  denoise false }
+            camera { position <0, 1.6, -3.2>  look_at <0, 0.2, 0.5>  fov 50 }
+            sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+            sun { elevation 25  azimuth -60  strength 3.5 }
+            fn q(p) = <p.x, 0, p.z> * 4
+            fn cobble_c(p) = mix(mix(#5e5a55, #e5ddd0, worley_id(q(p))), #3a3632, 1 - smoothstep(0, 0.06, worley_edge(q(p))))
+            box { min <-3, -0.1, -2>  max <0.2, 0, 4>  material { color cobble_c  roughness 0.8 } }
+            fn tile(p) = mix(#b04a2a, #e0a070, cell(<p.x, 0, p.z> * 2))
+            box { min <0.2, -0.1, -2>  max <3, 0, 4>  material { color tile  roughness 0.5 } }
+            fn w(p) = mix(#202840, #a0c0ff, worley(p * 6))
+            sphere { center <0.9, 0.4, 0.6>  radius 0.4  material { color w } }
+        "#;
+        let scene = crate::lang::compile(src).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        let err = block_error(&g, &c);
+        eprintln!("cell pattern blocks differ by {:.2}%", 100.0 * err);
+        assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
+    }
+
     /// Mean absolute difference of 8×8-pixel block means, relative to the
     /// CPU image's total.
     fn block_error(g: &Image, c: &Image) -> f64 {
