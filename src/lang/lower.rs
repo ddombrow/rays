@@ -65,14 +65,34 @@ const HEIGHT_FIELD_PARAMS: &[&str] = &["image", "function", "size", "resolution"
 thread_local! {
     /// The scene file's folder, where relative image paths start.
     static SCENE_DIR: std::cell::RefCell<std::path::PathBuf> = std::cell::RefCell::new(std::path::PathBuf::from("."));
+    /// Optional sandbox root: when set, relative image paths must resolve inside it.
+    static SCENE_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with relative paths read from `dir`.
 pub fn with_scene_dir<R>(dir: &std::path::Path, f: impl FnOnce() -> R) -> R {
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCENE_DIR.with(|d| *d.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
     let old = SCENE_DIR.with(|d| d.replace(dir.to_path_buf()));
-    let r = f();
-    SCENE_DIR.with(|d| *d.borrow_mut() = old);
-    r
+    let _reset = Reset(old);
+    f()
+}
+
+/// Run `f` restricting relative image paths to remain inside `root`.
+pub fn with_scene_root<R>(root: &std::path::Path, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::path::PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCENE_ROOT.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let old = SCENE_ROOT.with(|r| r.replace(Some(root.to_path_buf())));
+    let _reset = Reset(old);
+    f()
 }
 
 /// Blocks that become triangle meshes.
@@ -106,12 +126,18 @@ impl Geom {
     /// the flat one's vertices are split per triangle and given its face
     /// normals, so both keep their look.
     fn append(&mut self, mut g: Geom, m: &DMat4) {
-        let nm = glam::DMat3::from_mat4(*m).inverse().transpose();
+        let lin = glam::DMat3::from_mat4(*m);
+        let nm = lin.inverse().transpose();
         for p in &mut g.positions {
             *p = m.transform_point3(*p);
         }
         for n in &mut g.normals {
             *n = (nm * *n).normalize_or_zero();
+        }
+        if lin.determinant() < 0.0 {
+            for t in &mut g.tris {
+                t.swap(1, 2);
+            }
         }
         if self.normals.is_empty() != g.normals.is_empty() && !(self.tris.is_empty() && self.positions.is_empty()) {
             if self.normals.is_empty() {
@@ -176,6 +202,11 @@ fn key_value(k: &mut Vec<u64>, v: &Value, cache: &mut MeshCache) {
             k.extend([7, s.closed as u64, s.points.len() as u64]);
             k.extend(s.points.iter().flat_map(|p| p.to_array()).map(bits));
         }
+        Value::Str(s) => {
+            k.extend([8, s.len() as u64]);
+            k.extend(s.bytes().map(|b| b as u64));
+        }
+        Value::Func(f) => k.extend([9, Rc::as_ptr(f) as usize as u64]),
         // anything else fails when the mesh is built, which ends lowering
         _ => k.push(6),
     }
@@ -202,7 +233,14 @@ fn mesh_id_of(b: &Block, with_transforms: bool, cache: &mut MeshCache) -> u32 {
         let tag = match params.iter().position(|p| *p == it.key) {
             Some(i) => i as u64,
             None if with_transforms && TRANSFORMS.contains(&it.key.as_str()) => 100 + TRANSFORMS.iter().position(|p| *p == it.key).unwrap() as u64,
-            None => continue,
+            // Top-level placements share geometry across different materials and transforms;
+            // any other (invalid) key is hashed so it cannot hit a valid cache entry and skip validation.
+            None if !with_transforms && (it.key == "material" || TRANSFORMS.contains(&it.key.as_str())) => continue,
+            None => {
+                k.extend([200, it.key.len() as u64]);
+                k.extend(it.key.bytes().map(|b| b as u64));
+                continue;
+            }
         };
         k.push(tag);
         key_value(&mut k, &it.value, cache);
@@ -851,6 +889,18 @@ const MAX_FIELD_SIDE: usize = 2049;
 fn image_heights(it: &Item) -> Result<Heights, Error> {
     let name = as_str(it)?;
     let path = SCENE_DIR.with(|d| d.borrow().join(&name));
+    let sandbox_root = SCENE_ROOT.with(|r| r.borrow().clone());
+    if let Some(root) = sandbox_root {
+        let p = std::path::Path::new(&name);
+        if p.is_absolute() || !p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+            return Err(Error::new(it.span, format!("image path `{name}` must stay inside the workspace")));
+        }
+        let canon = std::fs::canonicalize(&path).map_err(|_| Error::new(it.span, format!("can't find the image `{name}`")))?;
+        let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+        if !canon.starts_with(&canon_root) || !canon.is_file() {
+            return Err(Error::new(it.span, format!("image path `{name}` is outside the workspace")));
+        }
+    }
     let img = image::open(&path).map_err(|e| {
         let msg = match &e {
             image::ImageError::IoError(io) if io.kind() == std::io::ErrorKind::NotFound => format!("can't find the image `{}`", path.display()),
@@ -1162,7 +1212,8 @@ fn unit_or_fn(it: &Item, what: &str, plain: &mut f64, func: &mut Option<Func>) -
         Value::Func(f) => {
             let f = trace::compile(f, it.span, Returns::Number, what)?;
             match f.ops[f.outputs[0] as usize] {
-                Op::Const(c) => *plain = c.clamp(0.0, 1.0),
+                Op::Const(c) if c.is_finite() => *plain = c.clamp(0.0, 1.0),
+                Op::Const(_) => return Err(Error::new(it.span, format!("`{what}` evaluated to a non-finite number"))),
                 _ => *func = Some(f),
             }
         }
@@ -1758,17 +1809,26 @@ impl Lowerer {
                     }
                     (None, None) => DVec3::NEG_Y, // a ceiling light
                 };
-                let q = rot_y_to(n);
                 // a thin body just behind the lit face, which sits at `center`
                 let t = 1e-4 * if rect { width.max(height) } else { radius };
                 if rect {
-                    let (u, v) = (q * DVec3::X * (width / 2.0), q * DVec3::NEG_Z * (height / 2.0));
+                    // Upright basis with u horizontal, v pointing up (for side walls), and u × v = n.
+                    let (u_dir, v_dir) = if n.y.abs() < 0.999 {
+                        let u_dir = DVec3::Y.cross(n).normalize();
+                        (u_dir, n.cross(u_dir))
+                    } else {
+                        let q = rot_y_to(n);
+                        (q * DVec3::X, q * DVec3::NEG_Z)
+                    };
+                    let rot = DMat4::from_cols(u_dir.extend(0.0), n.extend(0.0), (-v_dir).extend(0.0), DVec3::ZERO.extend(1.0));
+                    let (u, v) = (u_dir * (width / 2.0), v_dir * (height / 2.0));
                     self.light_body(
                         Light::Rect { center, u, v, color, power },
                         Shape::Cube,
-                        DMat4::from_translation(center - n * (t / 2.0)) * DMat4::from_quat(q) * DMat4::from_scale(DVec3::new(width / 2.0, t / 2.0, height / 2.0)),
+                        DMat4::from_translation(center - n * (t / 2.0)) * rot * DMat4::from_scale(DVec3::new(width / 2.0, t / 2.0, height / 2.0)),
                     );
                 } else {
+                    let q = rot_y_to(n);
                     self.light_body(
                         Light::Disk { center, normal: n, radius, color, power },
                         Shape::Cylinder,
@@ -2046,6 +2106,9 @@ impl Lowerer {
                 let major = pos("major", 1.0)?;
                 let minor = pos("minor", 0.25)?;
                 let n = vec_or("normal", DVec3::Y)?;
+                if n.length() < 1e-12 {
+                    return Err(Error::new(b.span, "torus normal can't be <0, 0, 0>"));
+                }
                 (
                     Shape::Torus { minor: minor / major },
                     DMat4::from_translation(vec_or("center", DVec3::ZERO)?)

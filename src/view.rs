@@ -83,7 +83,7 @@ fn build(context: &Context, scene: &Scene) -> Built {
             // and render black; show them as their tinted surface instead.
             metallic: (m.metallic as f32).min(0.3),
             roughness: (m.roughness as f32).max(0.35),
-            emissive: linear_to_srgb8(m.emission, 255),
+            emissive: linear_to_srgb8(if m.emission_fn.is_some() { DVec3::ZERO } else { m.emission }, 255),
             ..Default::default()
         };
         let mut material = if glass {
@@ -175,6 +175,7 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 
 fn set_camera(camera: &mut Camera, control: &mut OrbitControl, c: &crate::scene::Camera) {
     camera.set_view(v3(c.position), v3(c.look_at), v3(c.up));
+    camera.set_perspective_projection(degrees(c.fov as f32), 0.01, 2000.0);
     *control = OrbitControl::new(v3(c.look_at), 0.05, 2000.0);
 }
 
@@ -201,6 +202,7 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
     };
     let mut built = match load(&path) {
         Ok(scene) => build(&context, &scene),
+        Err(e) if screenshot.is_some() => return Err(e),
         Err(e) => {
             eprint!("{e}");
             build(&context, &empty())
@@ -216,13 +218,15 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
         v3(c.up),
         degrees(c.fov as f32),
         0.01,
-        1000.0,
+        2000.0,
     );
     let mut control = OrbitControl::new(v3(c.look_at), 0.05, 2000.0);
     let mut last_mtime = mtime(&path);
     let mut last_check = Instant::now();
     let mut frames = 0u32;
 
+    let save_err = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let save_err_loop = save_err.clone();
     window.render_loop(move |mut frame| {
         // reload on change
         if last_check.elapsed() > Duration::from_millis(250) {
@@ -235,6 +239,7 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
                     Ok(scene) => {
                         let camera_changed = scene.camera.position != built.camera.position
                             || scene.camera.look_at != built.camera.look_at
+                            || scene.camera.up != built.camera.up
                             || scene.camera.fov != built.camera.fov;
                         built = build(&context, &scene);
                         if camera_changed {
@@ -300,12 +305,15 @@ pub fn run(path: PathBuf, screenshot: Option<PathBuf>) -> Result<(), String> {
                 }
                 match image::save_buffer(out, &rgb, w, h, image::ExtendedColorType::Rgb8) {
                     Ok(()) => println!("wrote {} ({w}x{h})", out.display()),
-                    Err(e) => eprintln!("can't write {}: {e}", out.display()),
+                    Err(e) => *save_err_loop.borrow_mut() = Some(format!("can't write {}: {e}", out.display())),
                 }
                 return FrameOutput { exit: true, ..Default::default() };
             }
         }
         FrameOutput::default()
     });
+    if let Some(e) = save_err.borrow_mut().take() {
+        return Err(e);
+    }
     Ok(())
 }

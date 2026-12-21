@@ -270,11 +270,11 @@ fn f_pow(a: f32, b: f32) -> f32 {
 
 fn f_powi(a: f32, n: i32) -> f32 {
     var x = a;
-    var k = abs(n);
+    var k: u32 = select(u32(n), 0u - u32(n), n < 0);
     var r = 1.0;
     loop {
-        if k == 0 { break; }
-        if (k & 1) == 1 { r *= x; }
+        if k == 0u { break; }
+        if (k & 1u) == 1u { r *= x; }
         x *= x;
         k = k >> 1u;
     }

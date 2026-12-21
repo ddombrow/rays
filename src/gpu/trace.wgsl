@@ -14,6 +14,8 @@ const NO_LIGHT: u32 = 0xffffffffu;
 const MASK_SOLID: u32 = 1u;
 const MASK_ALL: u32 = 0xffu;
 const DELTA_ALPHA: f32 = 1e-3;
+/// Matches `scene::MAX_LAYER_DEPTH`.
+const MAX_LAYER_DEPTH: u32 = 16u;
 
 struct Uniforms {
     cam_pos: vec4f, // w: aperture (lens radius)
@@ -143,8 +145,9 @@ fn cosine_hemisphere(s: vec2f) -> vec3f {
 /// `one_minus` is 1 - cos of the half-angle, passed in so tiny cones (the
 /// sun) keep their precision: GPU `cos` is too coarse for it.
 fn uniform_cone(s: vec2f, one_minus: f32) -> vec3f {
-    let cos_t = 1.0 - s.x * one_minus;
-    let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    let t = s.x * one_minus;
+    let cos_t = 1.0 - t;
+    let sin_t = sqrt(max(t * (2.0 - t), 0.0));
     let phi = 2.0 * PI * s.y;
     return vec3f(sin_t * cos(phi), sin_t * sin(phi), cos_t);
 }
@@ -199,7 +202,9 @@ struct Hit {
 
 fn xform_normal(w2o: mat4x3f, n: vec3f) -> vec3f {
     // the inverse transpose of object-to-world is the transpose of world-to-object
-    return normalize(vec3f(dot(w2o[0], n), dot(w2o[1], n), dot(w2o[2], n)));
+    let v = vec3f(dot(w2o[0], n), dot(w2o[1], n), dot(w2o[2], n));
+    let l2 = dot(v, v);
+    return select(vec3f(0.0, 1.0, 0.0), v * inverseSqrt(l2), l2 > 0.0);
 }
 
 fn trace(o: vec3f, d: vec3f) -> Hit {
@@ -291,9 +296,15 @@ fn emission_at(m: Material, p: vec3f) -> vec3f {
 // `amount`, recursively, as `Scene::shading_material` does.
 fn shading_material(i: u32, p: vec3f) -> Material {
     var m = materials[i];
-    for (var depth = 0u; depth < 16u && m.kind == 3u; depth++) {
+    for (var depth = 0u; depth < MAX_LAYER_DEPTH && m.kind == 3u; depth++) {
         let amount = unit_fn(m.func, m.a.x, p);
         m = materials[select(m.bump, m.rough, rnd() < amount)];
+    }
+    if m.kind == 3u {
+        // Past MAX_LAYER_DEPTH, don't let aliased layer indices be read as function indices.
+        var safe: Material;
+        safe.params = vec4f(0.0, 0.5, 0.0, 1.5);
+        return safe;
     }
     return m;
 }
@@ -401,13 +412,22 @@ fn ggx_g1(n_v: f32, a2: f32) -> f32 {
     return 2.0 * n_v / (n_v + sqrt(a2 + (1.0 - a2) * n_v * n_v));
 }
 
-fn sample_ggx(n: vec3f, alpha: f32, s: vec2f) -> vec3f {
-    let a2 = alpha * alpha;
-    let cos2 = (1.0 - s.x) / (1.0 + (a2 - 1.0) * s.x);
-    let cos_t = sqrt(cos2);
-    let sin_t = sqrt(max(1.0 - cos2, 0.0));
+fn sample_ggx_vndf(n: vec3f, wo: vec3f, alpha: f32, s: vec2f) -> vec3f {
+    let t = basis_t(n);
+    let b = basis_b(n);
+    let v = vec3f(dot(wo, t), dot(wo, b), max(dot(wo, n), 1e-6));
+    let vh = normalize(vec3f(alpha * v.x, alpha * v.y, v.z));
+    let lensq = vh.x * vh.x + vh.y * vh.y;
+    let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(-vh.y, vh.x, 0.0) * inverseSqrt(lensq), lensq > 0.0);
+    let t2 = cross(vh, t1);
+    let r = sqrt(s.x);
     let phi = 2.0 * PI * s.y;
-    return to_world(vec3f(sin_t * cos(phi), sin_t * sin(phi), cos_t), n);
+    let p1 = r * cos(phi);
+    let k = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - k) * sqrt(max(1.0 - p1 * p1, 0.0)) + k * r * sin(phi);
+    let nh = t1 * p1 + t2 * p2 + vh * sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0));
+    let ne = normalize(vec3f(alpha * nh.x, alpha * nh.y, max(nh.z, 0.0)));
+    return normalize(t * ne.x + b * ne.y + n * ne.z);
 }
 
 fn reflect_about(v: vec3f, n: vec3f) -> vec3f {
@@ -468,10 +488,11 @@ fn bsdf_eval(b: Bsdf, wo: vec3f, wi: vec3f) -> Eval {
         let v_h = max(dot(wo, h), 1e-9);
         let a2 = b.alpha * b.alpha;
         let d = ggx_d(n_h, a2);
-        let g = ggx_g1(n_v, a2) * ggx_g1(n_l, a2);
+        let g1_v = ggx_g1(n_v, a2);
+        let g = g1_v * ggx_g1(n_l, a2);
         let fr = schlick(mix(vec3f(0.04), b.albedo, b.metallic), v_h);
         e.f += fr * (w_opaque * d * g / (4.0 * n_v));
-        e.pdf += p_opaque * b.p_spec * d * n_h / (4.0 * v_h);
+        e.pdf += p_opaque * b.p_spec * g1_v * d / (4.0 * n_v);
     }
     return e;
 }
@@ -481,7 +502,7 @@ fn sample_dielectric(b: Bsdf, wo: vec3f) -> BsdfSample {
     s.ok = false;
     var h = b.n;
     if b.alpha >= DELTA_ALPHA {
-        h = sample_ggx(b.n, b.alpha, rnd2());
+        h = sample_ggx_vndf(b.n, wo, b.alpha, rnd2());
     }
     let cos_i = dot(wo, h);
     if cos_i <= 0.0 {
@@ -500,8 +521,8 @@ fn sample_dielectric(b: Bsdf, wo: vec3f) -> BsdfSample {
         wi = -wo / b.eta + (cos_i / b.eta - cos_t) * h;
         tint = b.albedo;
     }
-    // reflections stay outside the real surface, refractions go in
-    if (dot(b.ng, wi) > 0.0) != reflected {
+    // reflections stay outside the surface, refractions go in
+    if (dot(b.ng, wi) > 0.0) != reflected || (dot(b.n, wi) > 0.0) != reflected {
         return s;
     }
     var weight = tint;
@@ -529,9 +550,8 @@ fn bsdf_sample(b: Bsdf, wo: vec3f) -> BsdfSample {
     x = (x - b.p_trans) / p_opaque;
     var wi: vec3f;
     if x < b.p_spec {
-        let h = sample_ggx(b.n, max(b.alpha, 1e-6), rnd2());
-        wi = reflect_about(wo, h);
         if spec_is_delta(b) {
+            wi = reflect_about(wo, b.n);
             if dot(b.n, wi) <= 0.0 || dot(b.ng, wi) <= 0.0 {
                 return s;
             }
@@ -543,6 +563,8 @@ fn bsdf_sample(b: Bsdf, wo: vec3f) -> BsdfSample {
             s.delta = true;
             return s;
         }
+        let h = sample_ggx_vndf(b.n, wo, b.alpha, rnd2());
+        wi = reflect_about(wo, h);
     } else {
         wi = to_world(cosine_hemisphere(rnd2()), b.n);
     }
@@ -559,7 +581,7 @@ fn bsdf_sample(b: Bsdf, wo: vec3f) -> BsdfSample {
 }
 
 fn has_smooth_lobes(b: Bsdf) -> bool {
-    return b.p_trans < 1.0;
+    return b.p_trans < 1.0 && (!spec_is_delta(b) || (1.0 - b.metallic) * (1.0 - b.transmission) > 0.0);
 }
 
 // ---------------------------------------------------------------- lights
@@ -790,7 +812,8 @@ fn radiance(o_in: vec3f, d_in: vec3f) -> Result {
                 if lt.b.z <= 0.0 {
                     continue;
                 }
-                if 1.0 - dot(d, lt.a.xyz) <= lt.b.z {
+                let diff = d - lt.a.xyz;
+                if 0.5 * dot(diff, diff) <= lt.b.z {
                     let pdf = 1.0 / (2.0 * PI * lt.b.z);
                     let w = select(power_heuristic(prev_pdf, pdf), 1.0, prev_delta);
                     e += lt.color.xyz * lt.b.x * pdf * w;
@@ -937,6 +960,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if finite3(r.l) {
         accum[pix] += vec4f(r.l, 1.0);
     }
-    accum[n + pix] += vec4f(r.albedo, 0.0);
-    accum[2u * n + pix] += vec4f(r.normal, 0.0);
+    if finite3(r.albedo) {
+        accum[n + pix] += vec4f(r.albedo, 0.0);
+    }
+    if finite3(r.normal) {
+        accum[2u * n + pix] += vec4f(r.normal, 0.0);
+    }
 }

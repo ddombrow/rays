@@ -34,15 +34,18 @@ const GEIST: Font = fontsource_font!(GEIST, weight: [400, 700], style: Normal);
 
 /// Shared by every request.
 struct Studio {
-    ws: Workspace,
+    ws: Arc<Workspace>,
     renders: Arc<Renders>,
 }
+
+/// Cap Studio renders at 16 megapixels (4096×4096) to prevent OOM from tiny inputs.
+const MAX_RENDER_PIXELS: u64 = 4096 * 4096;
 
 pub fn router(ws: Workspace) -> Router {
     module_router!()
         .discover()
         .assets(AssetBundle::load().unwrap())
-        .with(Studio { ws, renders: Arc::default() })
+        .with(Studio { ws: Arc::new(ws), renders: Arc::default() })
         // Lets the browser runtime rerun pages; register it after other layers.
         .layer(RuntimeLayer::new())
         .build()
@@ -80,15 +83,30 @@ struct EditQuery {
     file: Option<String>,
 }
 
+#[query_params(error = bad_request)]
+struct ImageQuery {
+    job: Option<u64>,
+}
+
 #[page]
 async fn home(cx: &Cx) -> Result<impl View> {
     let studio = context::<Studio>(cx);
-    let scenes = studio.ws.scenes();
+    let ws = studio.ws.clone();
+    let scenes = tokio::task::spawn_blocking(move || ws.scenes()).await.unwrap_or_default();
     let query = query_params::<EditQuery>(cx)?;
-    let file = query.file.clone().or_else(|| scenes.first().cloned()).unwrap_or_else(|| "scene.ray".into());
-    let (source, exists) = match studio.ws.read(&file) {
-        Ok(s) => (s, true),
-        Err(_) => (NEW_SCENE.to_string(), false),
+    let requested = query.file.clone().or_else(|| scenes.first().cloned()).unwrap_or_else(|| "scene.ray".into());
+    let ws = studio.ws.clone();
+    let req = requested.clone();
+    let loaded = tokio::task::spawn_blocking(move || ws.read_scene(&req)).await.unwrap_or_else(|_| Err("read cancelled".into()));
+    let (file, source, exists, load_error) = match loaded {
+        Ok(Some(s)) => (requested, s, true, None),
+        Ok(None) => (requested, NEW_SCENE.to_string(), false, None),
+        Err(e) => {
+            // Do not silently substitute NEW_SCENE over an unreadable or invalid file
+            // (or point at scene.ray, which might already exist): leave the buffer
+            // unnamed until the user picks a file name on Save.
+            (String::new(), NEW_SCENE.to_string(), false, Some(e))
+        }
     };
     let cycles = crate::features::cycles::binary().is_some();
     // Names the editor colors, straight from the language.
@@ -99,12 +117,12 @@ async fn home(cx: &Cx) -> Result<impl View> {
     .to_string();
 
     Ok(view! {
-        <div id="studio" class="flex h-full flex-col bg-background text-foreground" data-file=(&file) data-exists=(if exists { "1" } else { "0" })>
+        <div id="studio" class="flex h-full flex-col bg-background text-foreground" data-file=(&file) data-exists=(if exists { "1" } else { "0" }) data-load-error=(load_error.as_deref().unwrap_or(""))>
             <header class="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
                 <span class="font-bold tracking-tight">"rays"</span>
                 <span class="text-muted-foreground">"studio"</span>
                 <span class="mx-2 h-5 w-px bg-border"></span>
-                <span id="file-name" class="font-mono text-sm">(&file)</span>
+                <span id="file-name" class="font-mono text-sm">(if file.is_empty() { "(unsaved)" } else { &file })</span>
                 badge(variant: BadgeVariant::Secondary, attrs: attributes! { id="dirty" hidden=(true) }, "unsaved")
                 <span class="flex-1"></span>
                 button(variant: ButtonVariant::Ghost, size: ButtonSize::Sm, attrs: attributes! { id="save" title="Save (Ctrl+S)" },
@@ -141,7 +159,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
                             <span class="truncate">(scene)</span>
                         </a>
                     }
-                    if !exists {
+                    if !exists && !file.is_empty() {
                         <a href="#" class="file active">icon(data: iconify_icon!("lucide:file-code")) <span class="truncate">(&file) " (new)"</span></a>
                     }
                 </nav>
@@ -214,23 +232,36 @@ struct CheckInput {
 }
 
 /// Compile `source`, reading relative paths (height field images) from the
-/// scene's folder in the workspace.
+/// scene's folder in the workspace, sandboxed to `ws.root()`.
 fn compile(ws: &Workspace, file: Option<&str>, source: &str) -> std::result::Result<rays::scene::Scene, SourceError> {
     let path = file.and_then(|f| ws.resolve(f).ok());
     let dir = path.as_deref().and_then(Path::parent).unwrap_or(ws.root());
-    rays::lang::compile_in(source, dir).map_err(|e| SourceError {
+    let scene = rays::lang::compile_in_sandbox(source, dir, ws.root()).map_err(|e| SourceError {
         line: e.span.line,
         col: e.span.col,
         message: e.msg.clone(),
         hint: e.hint.clone(),
         text: e.render(file.unwrap_or("scene.ray"), source),
-    })
+    })?;
+    if let rays::scene::Sky::Hdri { path: hdri, .. } = &scene.sky {
+        ws.resolve_asset(dir, hdri).map_err(|msg| SourceError {
+            line: 1,
+            col: 1,
+            message: msg.clone(),
+            hint: Some("HDRI files must live inside the workspace".into()),
+            text: msg,
+        })?;
+    }
+    Ok(scene)
 }
 
 #[route(POST "/api/check")]
 async fn check(cx: &Cx, Json(input): Json<CheckInput>) -> Result<Json<CheckResult>> {
-    let studio = context::<Studio>(cx);
-    Ok(Json(match compile(&studio.ws, input.file.as_deref(), &input.source) {
+    let ws = context::<Studio>(cx).ws.clone();
+    let res = tokio::task::spawn_blocking(move || compile(&ws, input.file.as_deref(), &input.source))
+        .await
+        .unwrap_or_else(|_| Err(SourceError { line: 1, col: 1, message: "check interrupted".into(), hint: None, text: "check interrupted".into() }));
+    Ok(Json(match res {
         Ok(s) => CheckResult {
             ok: true,
             summary: format!(
@@ -262,9 +293,13 @@ struct SaveInput {
 
 #[route(POST "/api/save")]
 async fn save(cx: &Cx, Json(input): Json<SaveInput>) -> Result<Json<Saved>> {
-    let studio = context::<Studio>(cx);
-    Ok(Json(match studio.ws.write(&input.file, &input.source) {
-        Ok(()) => Saved { ok: true, message: format!("saved {}", input.file) },
+    let ws = context::<Studio>(cx).ws.clone();
+    let file = input.file.clone();
+    let res = tokio::task::spawn_blocking(move || ws.write(&input.file, &input.source))
+        .await
+        .unwrap_or_else(|_| Err("save interrupted".into()));
+    Ok(Json(match res {
+        Ok(()) => Saved { ok: true, message: format!("saved {file}") },
         Err(message) => Saved { ok: false, message },
     }))
 }
@@ -285,11 +320,28 @@ struct RenderInput {
 #[route(POST "/api/render")]
 async fn render(cx: &Cx, Json(input): Json<RenderInput>) -> Result<Json<CheckResult>> {
     let studio = context::<Studio>(cx);
-    let mut scene = match compile(&studio.ws, input.file.as_deref(), &input.source) {
+    let ws = studio.ws.clone();
+    let file_for_compile = input.file.clone();
+    let src_for_compile = input.source.clone();
+    let mut scene = match tokio::task::spawn_blocking(move || compile(&ws, file_for_compile.as_deref(), &src_for_compile))
+        .await
+        .unwrap_or_else(|_| Err(SourceError { line: 1, col: 1, message: "compile interrupted".into(), hint: None, text: "compile interrupted".into() }))
+    {
         Ok(s) => s,
         Err(e) => return Ok(Json(CheckResult { error: Some(e), ..Default::default() })),
     };
-    let path = input.file.as_deref().and_then(|f| studio.ws.resolve(f).ok());
+    let path = match input.file.as_deref() {
+        Some(f) => match studio.ws.resolve(f) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                return Ok(Json(CheckResult {
+                    error: Some(SourceError { line: 1, col: 1, message: msg.clone(), hint: None, text: msg }),
+                    ..Default::default()
+                }));
+            }
+        },
+        None => None,
+    };
     let base = path.as_deref().and_then(Path::parent).unwrap_or(studio.ws.root()).to_path_buf();
     let st = &mut scene.settings;
     let summary = if input.preview {
@@ -300,9 +352,24 @@ async fn render(cx: &Cx, Json(input): Json<RenderInput>) -> Result<Json<CheckRes
     } else {
         format!("render {}×{} @ {} spp", st.width, st.height, st.samples)
     };
+    if (st.width as u64).saturating_mul(st.height as u64) > MAX_RENDER_PIXELS {
+        let msg = format!("render size {}×{} exceeds Studio's limit ({} megapixels)", st.width, st.height, MAX_RENDER_PIXELS / 1_000_000);
+        return Ok(Json(CheckResult {
+            error: Some(SourceError { line: 1, col: 1, message: msg.clone(), hint: Some("use the `rays render` CLI for huge images".into()), text: msg }),
+            ..Default::default()
+        }));
+    }
     // Full renders are saved next to the scene, as `rays render` does.
-    let out = match (&path, &input.file, input.preview) {
-        (Some(p), Some(f), false) => Some(Output { png: p.with_extension("png"), shown_as: Path::new(f).with_extension("png").display().to_string() }),
+    let out = match (&input.file, input.preview) {
+        (Some(f), false) => match studio.ws.resolve_output_png(f) {
+            Ok(png) => Some(Output { png, shown_as: Path::new(f).with_extension("png").display().to_string() }),
+            Err(msg) => {
+                return Ok(Json(CheckResult {
+                    error: Some(SourceError { line: 1, col: 1, message: msg.clone(), hint: None, text: msg }),
+                    ..Default::default()
+                }));
+            }
+        },
         _ => None,
     };
     let warnings = rays::render::warnings(&scene);
@@ -321,9 +388,13 @@ async fn stop(cx: &Cx) -> Result<Json<bool>> {
 #[route(GET "/api/image.png")]
 async fn image(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
     let renders = context::<Studio>(cx).renders.clone();
-    let png = tokio::task::spawn_blocking(move || renders.png()).await.expect("encoding doesn't panic");
+    let job = query_params::<ImageQuery>(cx)?.job;
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let png = match tokio::task::spawn_blocking(move || renders.png(job)).await {
+        Ok(png) => png,
+        Err(_) => return Ok((StatusCode::INTERNAL_SERVER_ERROR, headers, b"image encoding failed".to_vec())),
+    };
     Ok(match png {
         Some(png) => {
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
@@ -337,11 +408,14 @@ async fn image(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
 /// the render pane shows when a file is opened.
 #[route(GET "/api/saved.png")]
 async fn saved(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
-    let studio = context::<Studio>(cx);
-    let query = query_params::<EditQuery>(cx)?;
+    let ws = context::<Studio>(cx).ws.clone();
+    let file = query_params::<EditQuery>(cx)?.file.clone();
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    let png = query.file.as_deref().and_then(|f| studio.ws.resolve(f).ok()).and_then(|p| std::fs::read(p.with_extension("png")).ok());
+    let png = match file {
+        Some(f) => tokio::task::spawn_blocking(move || ws.read_saved_png(&f)).await.ok().flatten(),
+        None => None,
+    };
     Ok(match png {
         Some(png) => {
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));

@@ -157,8 +157,12 @@ impl<'a> Renderer<'a> {
                             let sy = 1.0 - 2.0 * (y as f64 + jy) / h as f64;
                             let ray = cam.ray(sx, sy, &mut rng);
                             let (l, aux) = self.radiance(ray, &mut rng);
-                            aux_sum.albedo += aux.albedo;
-                            aux_sum.normal += aux.normal;
+                            if aux.albedo.is_finite() {
+                                aux_sum.albedo += aux.albedo;
+                            }
+                            if aux.normal.is_finite() {
+                                aux_sum.normal += aux.normal;
+                            }
                             if l.is_finite() {
                                 sum += l;
                                 let v = perceptual(luminance(l) * exposure);

@@ -151,13 +151,20 @@ fn run(a: Args) -> Result<(), String> {
                 st.samples = st.samples.min(16);
             }
             match (a.width, a.height) {
+                (Some(0), _) | (_, Some(0)) => return Err("width and height must be positive integers".into()),
                 (Some(w), Some(h)) => (st.width, st.height) = (w, h),
                 (Some(w), None) => (st.width, st.height) = (w, ((w as f64 * aspect).round() as u32).max(1)),
                 (None, Some(h)) => (st.width, st.height) = (((h as f64 / aspect).round() as u32).max(1), h),
                 _ => {}
             }
+            if st.width == 0 || st.height == 0 {
+                return Err("width and height must be positive integers".into());
+            }
             if let Some(s) = a.samples {
-                st.samples = s.max(1);
+                if s == 0 {
+                    return Err("samples must be a positive integer".into());
+                }
+                st.samples = s;
             }
             if let Some(n) = a.noise {
                 st.noise_threshold = n.max(0.0);

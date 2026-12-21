@@ -298,20 +298,22 @@ fn material(l: &mut Layer, path: &str, scene: &Scene, i: usize, fallback: DVec3)
     l.connect(path, "outputs:surface", "token", &format!("{ps}.outputs:surface"));
 
     // Cycles' own nodes, for HdCycles (the `cycles` render context)
-    let out = cycles_surface(l, &format!("{path}/"), scene, i);
+    let out = cycles_surface(l, &format!("{path}/"), scene, i, 0);
     l.connect(path, "outputs:cycles:surface", "token", &out);
 }
 
 /// Material `i` as a Cycles closure, its nodes named `{p}Cycles…`; returns
 /// the closure output's path. A layered material mixes its two layers'
 /// closures with a Mix Shader (`p` grows by `Base`/`Top` for each).
-fn cycles_surface(l: &mut Layer, p: &str, scene: &Scene, i: usize) -> String {
+fn cycles_surface(l: &mut Layer, p: &str, scene: &Scene, i: usize, depth: usize) -> String {
     let m = &scene.materials[i];
-    if let Some(layer) = &m.layer {
-        let base = cycles_surface(l, &format!("{p}Base"), scene, layer.base);
-        let top = cycles_surface(l, &format!("{p}Top"), scene, layer.top);
+    if let Some(layer) = &m.layer
+        && depth < crate::scene::MAX_LAYER_DEPTH
+    {
+        let base = cycles_surface(l, &format!("{p}Base"), scene, layer.base, depth + 1);
+        let top = cycles_surface(l, &format!("{p}Top"), scene, layer.top, depth + 1);
         let fac = match &layer.amount_fn {
-            Some(f) => cycles_func(l, &format!("{p}CyclesAmount"), f).remove(0),
+            Some(f) => cycles_func(l, &format!("{p}CyclesAmount"), f).into_iter().next().unwrap_or(In::Value(0.0)),
             None => In::Value(layer.amount),
         };
         // (1 - fac) · closure1 + fac · closure2; Cycles clamps fac to [0, 1]
@@ -450,14 +452,21 @@ fn cycles_func(l: &mut Layer, prefix: &str, f: &Func) -> Vec<In> {
                 let gt = math(l, prefix, &mut n, "greater_than", &[r(a), r(b)]);
                 math(l, prefix, &mut n, "subtract", &[In::Value(1.0), gt])
             }
-            Eq(a, b) => math(l, prefix, &mut n, "compare", &[r(a), r(b), In::Value(0.0)]),
+            Eq(a, b) => {
+                // Exact equality: Cycles' `compare` enforces a minimum 1e-5 epsilon.
+                let diff = math(l, prefix, &mut n, "subtract", &[r(a), r(b)]);
+                let ad = math(l, prefix, &mut n, "absolute", &[diff]);
+                let ne = math(l, prefix, &mut n, "greater_than", &[ad, In::Value(0.0)]);
+                math(l, prefix, &mut n, "subtract", &[In::Value(1.0), ne])
+            }
             Select(c, a, b) => {
                 let p = node(l, prefix, &mut n, "cycles_mix_float");
                 l.attr(&p, "inputs:use_clamp", "bool", Value::Bool(false));
-                let nz = math(l, prefix, &mut n, "compare", &[r(c), In::Value(0.0), In::Value(0.0)]);
+                let ac = math(l, prefix, &mut n, "absolute", &[r(c)]);
+                let nz = math(l, prefix, &mut n, "greater_than", &[ac, In::Value(0.0)]);
                 input(l, &p, "inputs:fac", nz);
-                input(l, &p, "inputs:a", r(a));
-                input(l, &p, "inputs:b", r(b));
+                input(l, &p, "inputs:a", r(b));
+                input(l, &p, "inputs:b", r(a));
                 l.attr(&p, "outputs:result", "float", Value::None);
                 In::Link(format!("{p}.outputs:result"))
             }
@@ -713,6 +722,9 @@ fn sky(l: &mut Layer, scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<St
         }
         Sky::Hdri { path, strength, rotation } => {
             let file = asset_path(&base.join(path), out);
+            if file.contains("@@@") || file.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                return Err(format!("invalid HDRI asset path: {path:?}"));
+            }
             l.prim(p, "DomeLight", Specifier::Def);
             l.attr(p, "inputs:texture:file", "asset", Value::AssetPath(sdf::AssetPath::new(file)));
             l.attr(p, "inputs:texture:format", "token", Value::Token("latlong".into()));
@@ -1021,5 +1033,13 @@ mod tests {
         let Some(Value::Float(i)) = spec.get(FieldKey::Default.as_str()) else { panic!("no intensity") };
         let want = 100.0 / (std::f64::consts::PI * 2.0); // power / (π · area)
         assert!((*i as f64 - want).abs() < 1e-4, "{i} vs {want}");
+    }
+
+    #[test]
+    fn rejects_usda_asset_path_injection() {
+        let scene = crate::lang::compile(r#"sky { hdri "evil@@@\n def Xform \"pwn\" {}" }"#).unwrap();
+        let out = std::env::temp_dir().join("rays_usd_inject_test.usda");
+        let err = export(&scene, Path::new("."), &out).unwrap_err();
+        assert!(err.contains("invalid HDRI asset path"), "{err}");
     }
 }

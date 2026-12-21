@@ -288,7 +288,7 @@ fn material(x: &mut String, name: &str, m: &Material) {
         num(m.ior),
         num(m.transmission)
     );
-    if m.emission != DVec3::ZERO {
+    if m.emission != DVec3::ZERO && m.emission_fn.is_none() {
         let _ = write!(x, " emission_color=\"{}\" emission_strength=\"1\"", v3(m.emission));
     }
     x.push_str(" />\n");
@@ -301,7 +301,9 @@ fn material(x: &mut String, name: &str, m: &Material) {
 /// One mesh, placed by `t` and written in Cycles' world space.
 fn mesh(x: &mut String, part: &MeshPart, t: DMat4, colors: Option<&ColorSource>) {
     let to_world = |p: &[f32; 3]| t.transform_point3(DVec3::from_array(p.map(|c| c as f64)));
-    let normal_m = DMat3::from_mat4(t).inverse().transpose();
+    let lin = DMat3::from_mat4(t);
+    let normal_m = lin.inverse().transpose();
+    let flip = lin.determinant() < 0.0;
     x.push_str("<mesh P=\"");
     for p in &part.positions {
         let _ = write!(x, "{} ", v3(zup(to_world(p))));
@@ -312,8 +314,9 @@ fn mesh(x: &mut String, part: &MeshPart, t: DMat4, colors: Option<&ColorSource>)
         x.push_str("3 ");
     }
     x.push_str("\" verts=\"");
-    for i in &part.indices {
-        let _ = write!(x, "{i} ");
+    for &[i0, i1, i2] in part.indices.as_chunks::<3>().0 {
+        let [a, b, c] = if flip { [i0, i2, i1] } else { [i0, i1, i2] };
+        let _ = write!(x, "{a} {b} {c} ");
     }
     x.push('"');
     if has_normals(part) {
@@ -327,8 +330,9 @@ fn mesh(x: &mut String, part: &MeshPart, t: DMat4, colors: Option<&ColorSource>)
     if let Some(c) = colors {
         let cols: Vec<String> = part.positions.iter().map(|p| v3(c.at(to_world(p)))).collect();
         x.push_str(" tangent=\"");
-        for i in &part.indices {
-            let _ = write!(x, "{} ", cols[*i as usize]);
+        for &[i0, i1, i2] in part.indices.as_chunks::<3>().0 {
+            let [a, b, c] = if flip { [i0, i2, i1] } else { [i0, i1, i2] };
+            let _ = write!(x, "{} {} {} ", cols[a as usize], cols[b as usize], cols[c as usize]);
         }
         x.push('"');
     }
@@ -447,5 +451,18 @@ mod tests {
     fn relative_paths_climb_out() {
         let r = relative(Path::new("/a/b/sky.hdr"), Path::new("/a/c/d/scene.xml"));
         assert_eq!(r, "../../b/sky.hdr");
+    }
+
+    #[test]
+    fn mirrored_mesh_flips_winding_and_emission_fn_not_solid_white() {
+        let text = export_text(
+            r#"
+            fn glow(p) = select(p.x > 0, #fff, #000)
+            let tri = mesh { vertices [<0,0,0>, <1,0,0>, <0,1,0>]  triangles [<0,1,2>] }
+            tri { scale <-1, 1, 1>  material { emission glow  emission_strength 5 } }
+            "#,
+        );
+        assert!(text.contains("verts=\"0 2 1 \""), "mirrored winding should flip: {text}");
+        assert!(!text.contains("emission_color=\"5 5 5\""), "emission_fn must not export solid white: {text}");
     }
 }

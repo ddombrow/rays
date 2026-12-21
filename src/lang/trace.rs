@@ -432,14 +432,14 @@ pub enum Returns {
 
 /// Compile `f` into a runtime function of the point.
 pub fn compile(f: &Rc<Func>, span: Span, returns: Returns, what: &str) -> Result<func::Func, Error> {
-    struct Reset;
+    struct Reset(Option<Tape>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            TAPE.with(|t| *t.borrow_mut() = None);
+            TAPE.with(|t| *t.borrow_mut() = self.0.take());
         }
     }
-    TAPE.with(|t| *t.borrow_mut() = Some(Tape::default()));
-    let _reset = Reset;
+    let prev = TAPE.with(|t| t.borrow_mut().replace(Tape::default()));
+    let _reset = Reset(prev);
 
     let (x, y, z) = (push(Op::X), push(Op::Y), push(Op::Z));
     let args = match f.params.len() {

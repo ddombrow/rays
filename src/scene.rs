@@ -25,35 +25,44 @@ pub struct Scene {
     pub objects: Vec<Node>,
 }
 
+/// Maximum nesting depth for layered materials, shared across CPU, GPU, and USD.
+pub const MAX_LAYER_DEPTH: usize = 16;
+
 impl Scene {
     /// The material to shade with at `p` for material `i`: a layered
     /// material picks its top with probability `amount` (so on average the
     /// two blend, like Cycles' Mix Shader), recursively. `u` is a uniform
     /// random number in [0, 1); it is reused, rescaled, at each level.
     pub fn shading_material(&self, mut i: usize, p: DVec3, mut u: f64) -> &Material {
-        loop {
+        for _ in 0..MAX_LAYER_DEPTH {
             let m = &self.materials[i];
             let Some(l) = &m.layer else { return m };
             let a = l.amount_at(p);
-            if u < a {
+            if a <= 0.0 {
+                i = l.base;
+            } else if a >= 1.0 {
                 i = l.top;
-                u /= a;
+            } else if u < a {
+                i = l.top;
+                u = (u / a).min(1.0 - f64::EPSILON);
             } else {
                 i = l.base;
-                u = (u - a) / (1.0 - a);
+                u = ((u - a) / (1.0 - a)).min(1.0 - f64::EPSILON);
             }
         }
+        &self.materials[i]
     }
 
     /// A single material standing for material `i` in previews: a layered
     /// material shows its base, or its top when the amount is a number
     /// above one half.
     pub fn preview_material(&self, mut i: usize) -> &Material {
-        loop {
+        for _ in 0..MAX_LAYER_DEPTH {
             let m = &self.materials[i];
             let Some(l) = &m.layer else { return m };
             i = if l.amount_fn.is_none() && l.amount > 0.5 { l.top } else { l.base };
         }
+        &self.materials[i]
     }
 }
 
@@ -406,5 +415,11 @@ mod tests {
         for (got, want) in counts.iter().zip([0.375, 0.125, 0.5]) {
             assert!((got - want).abs() < 1e-3, "{counts:?}");
         }
+        // Nested layer with u very close to 1.0 and inner a == 1.0 must pick top (never base/NaN)
+        let inner = layer(0, 1, 1.0);
+        scene.materials.push(inner); // index 5
+        scene.materials.push(layer(5, 2, 0.3)); // index 6
+        let m = scene.shading_material(6, DVec3::ZERO, f64::from_bits(1.0_f64.to_bits() - 1));
+        assert_eq!(m.color.at(DVec3::ZERO), DVec3::splat(1.0));
     }
 }

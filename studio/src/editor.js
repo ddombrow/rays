@@ -100,9 +100,9 @@ source.addEventListener("keydown", (e) => {
     const indent = value.slice(lineStart, at).match(/^\s*/)[0];
     const opens = /[{[(]\s*$/.test(value.slice(lineStart, at));
     insert("\n" + indent + (opens ? "  " : ""));
-  } else if (e.key === "}" ) {
+  } else if (e.key === "}" && at === source.selectionEnd) {
     const lineStart = value.lastIndexOf("\n", at - 1) + 1;
-    if (/^\s{2,}$/.test(value.slice(lineStart, at))) {
+    if (/^ {2,}$/.test(value.slice(lineStart, at))) {
       source.setSelectionRange(at - 2, at);
     }
   }
@@ -177,13 +177,14 @@ function showCheck(result) {
 
 let checkTimer;
 let checkSeq = 0;
+const fileParam = () => (file ? file : null);
 source.addEventListener("input", () => {
   paint();
   clearTimeout(checkTimer);
   checkTimer = setTimeout(async () => {
     const seq = ++checkSeq;
     try {
-      const result = await post("/api/check", { file, source: source.value });
+      const result = await post("/api/check", { file: fileParam(), source: source.value });
       if (seq === checkSeq) showCheck(result);
     } catch (e) {
       $("check").textContent = String(e);
@@ -193,13 +194,26 @@ source.addEventListener("input", () => {
 
 async function save() {
   try {
+    let target = file;
+    if (!target) {
+      const raw = prompt("Save scene as (inside the workspace):", "untitled.ray");
+      const name = raw ? raw.trim() : "";
+      if (!name) return;
+      target = name.endsWith(".ray") ? name : name + ".ray";
+    }
     const text = source.value;
-    const result = await post("/api/save", { file, source: text });
+    const result = await post("/api/save", { file: target, source: text });
     log(result.ok ? "ok" : "error", result.message);
     if (!result.ok) return;
+    const wasUnnamed = !file;
+    file = target;
     saved = text;
     paint();
-    if (studio.dataset.exists !== "1") location.reload(); // show it in the file list
+    if (wasUnnamed) {
+      location.href = `/?file=${encodeURIComponent(target)}`;
+    } else if (studio.dataset.exists !== "1") {
+      location.reload(); // show it in the file list
+    }
   } catch (e) {
     log("error", String(e));
   }
@@ -217,14 +231,24 @@ engine.addEventListener("change", () => localStorage.setItem("rays.engine", engi
 
 async function render(preview) {
   try {
-    const result = await post("/api/render", { file, source: source.value, preview, engine: engine.value });
+    ++checkSeq;
+    const result = await post("/api/render", { file: fileParam(), source: source.value, preview, engine: engine.value });
     showCheck(result);
     if (result.error) {
       log("error", result.error.text, result.error);
       return;
     }
-    log("", `${file}: ${result.summary}`);
+    initialJob = null;
+    log("", `${file || "(unsaved)"}: ${result.summary}`);
     for (const w of result.warnings) log("warning", `warning: ${w}`);
+  } catch (e) {
+    log("error", String(e));
+  }
+}
+
+async function stopRender() {
+  try {
+    await post("/api/stop", {});
   } catch (e) {
     log("error", String(e));
   }
@@ -233,23 +257,24 @@ async function render(preview) {
 $("save").addEventListener("click", save);
 $("render").addEventListener("click", () => render(false));
 $("preview").addEventListener("click", () => render(true));
-$("stop").addEventListener("click", () => post("/api/stop", {}));
+$("stop").addEventListener("click", stopRender);
 
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (mod && e.key === "s") {
+  if (mod && e.key.toLowerCase() === "s") {
     e.preventDefault();
     save();
   } else if (mod && e.key === "Enter") {
     e.preventDefault();
     render(e.shiftKey);
   } else if (e.key === "Escape" && rendering) {
-    post("/api/stop", {});
+    stopRender();
   }
 });
 
 $("new-file").addEventListener("click", () => {
-  const name = prompt("New scene file (inside the workspace):", "scenes/untitled.ray");
+  const raw = prompt("New scene file (inside the workspace):", "scenes/untitled.ray");
+  const name = raw ? raw.trim() : "";
   if (!name) return;
   location.href = `/?file=${encodeURIComponent(name.endsWith(".ray") ? name : name + ".ray")}`;
 });
@@ -261,29 +286,44 @@ window.addEventListener("beforeunload", (e) => {
 // ---- the render window -----------------------------------------------------
 
 const image = $("image");
+let shownJob = 0;
 let shownFrame = 0;
+let wantedJob = 0;
 let wantedFrame = 0;
 let loading = false;
-let lastJob = 0;
-let lastState = "idle";
+let retryCount = 0;
+let firstStatus = true;
+let initialJob = null;
+let reportedJob = null;
 
 function loadImage() {
-  if (loading || shownFrame >= wantedFrame) return;
+  if (loading || (shownJob === wantedJob && shownFrame >= wantedFrame) || wantedFrame === 0) return;
   loading = true;
+  const job = wantedJob;
   const frame = wantedFrame;
   const next = new Image();
   next.onload = () => {
+    loading = false;
+    retryCount = 0;
+    if (job !== wantedJob) {
+      loadImage();
+      return;
+    }
     image.src = next.src;
     image.hidden = false;
     $("placeholder").hidden = true;
+    shownJob = job;
     shownFrame = frame;
-    loading = false;
     loadImage();
   };
   next.onerror = () => {
     loading = false;
+    if (job === wantedJob && retryCount < 3) {
+      retryCount += 1;
+      setTimeout(loadImage, 250 * retryCount);
+    }
   };
-  next.src = `/api/image.png?frame=${frame}`;
+  next.src = `/api/image.png?job=${job}&frame=${frame}`;
 }
 
 image.addEventListener("click", () => image.classList.toggle("actual"));
@@ -304,11 +344,20 @@ savedImage.onload = () => {
   dl.href = savedImage.src;
   dl.download = file.split("/").pop().replace(/\.ray$/, ".png");
 };
-savedImage.src = `/api/saved.png?file=${encodeURIComponent(file)}&t=${Date.now()}`;
+if (file) {
+  savedImage.src = `/api/saved.png?file=${encodeURIComponent(file)}&t=${Date.now()}`;
+}
 
 const events = new EventSource("/api/events");
 events.addEventListener("status", (e) => {
   const s = JSON.parse(e.data);
+  const ended = ["done", "stopped", "failed"].includes(s.state);
+  if (firstStatus) {
+    firstStatus = false;
+    if (ended) initialJob = s.job;
+  } else if (s.job !== initialJob) {
+    initialJob = null;
+  }
   rendering = s.state === "rendering" || s.state === "denoising";
   $("stop").hidden = !rendering;
   $("busy").hidden = !rendering;
@@ -316,31 +365,52 @@ events.addEventListener("status", (e) => {
   $("progress").value = rendering ? percent : 0;
   const what = s.state === "denoising" ? "denoising" : s.state === "rendering" ? `${Math.round(percent)}%` : s.state;
   const on = s.device ? ` · ${s.device}` : "";
-  const ours = s.state !== "idle" && s.file === file;
+  const ours = s.state !== "idle" && (file ? s.file === file : s.file === null);
+  const dl = $("download");
   if (ours) {
     $("render-status").textContent = `${what} · ${s.width}×${s.height}${on} · ${s.seconds.toFixed(1)}s`;
+    if (s.job !== shownJob || s.frame < shownFrame) {
+      shownJob = 0;
+      shownFrame = 0;
+    }
+    wantedJob = s.job;
     wantedFrame = s.frame;
     loadImage();
-    const dl = $("download");
     dl.hidden = rendering;
-    dl.href = "/api/image.png";
+    dl.href = `/api/image.png?job=${s.job}`;
     dl.download = (s.file ?? "render.ray").split("/").pop().replace(/\.ray$/, ".png");
   } else if (rendering) {
     // another scene renders in the background; Stop still stops it
     $("render-status").textContent = `${what} · rendering ${s.file ?? "another scene"}${on}`;
+    if (savedShown) {
+      dl.hidden = false;
+      dl.href = savedImage.src;
+    } else {
+      dl.hidden = true;
+    }
   } else {
     $("render-status").textContent = savedShown ? "last saved render" : "";
+    if (savedShown) {
+      dl.hidden = false;
+      dl.href = savedImage.src;
+    } else {
+      dl.hidden = true;
+    }
   }
-  // report each job's end once (not the one already finished when the page loaded)
-  const ended = ["done", "stopped", "failed"].includes(s.state);
-  if (ours && ended && s.job === lastJob && lastState !== s.state) {
+  // report each job's end once (including jobs that finish/fail in <100ms,
+  // while skipping one already finished before the page loaded)
+  if (ours && ended && s.job !== initialJob && s.job !== reportedJob) {
+    reportedJob = s.job;
     const kind = s.state === "done" ? "ok" : s.state === "failed" ? "error" : "";
     log(kind, `${s.state} in ${s.seconds.toFixed(1)}s${s.message ? ": " + s.message : ""}`);
   }
-  lastJob = s.job;
-  lastState = s.state;
 });
 events.addEventListener("error", () => {
+  rendering = false;
+  $("stop").hidden = true;
+  $("busy").hidden = true;
+  shownJob = 0;
+  shownFrame = 0;
   $("render-status").textContent = "lost connection to the studio server; retrying…";
 });
 
@@ -350,10 +420,14 @@ $("splitter").addEventListener("pointerdown", (e) => {
   const pane = $("render-pane");
   const right = pane.getBoundingClientRect().right;
   e.target.setPointerCapture(e.pointerId);
-  const move = (ev) => (pane.style.width = `${Math.max(256, right - ev.clientX)}px`);
+  const move = (ev) => {
+    const max = Math.max(256, window.innerWidth - 320);
+    pane.style.width = `${Math.min(max, Math.max(256, right - ev.clientX))}px`;
+  };
   e.target.addEventListener("pointermove", move);
-  e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true });
+  e.target.addEventListener("lostpointercapture", () => e.target.removeEventListener("pointermove", move), { once: true });
 });
 
+if (studio.dataset.loadError) log("error", studio.dataset.loadError);
 paint();
 source.dispatchEvent(new Event("input"));

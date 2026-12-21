@@ -5,13 +5,59 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rays::glam::DVec3;
 use rays::render::Image;
 use rays::scene::Scene;
+
+/// RAII temp directory removed on drop (including early error or panic).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self, String> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let seq = N.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("rays-cycles-{pid}-{nanos:x}-{seq}"));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            match b.create(&dir) {
+                Ok(()) => return Ok(TempDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("can't make temp dir: {e}")),
+            }
+        }
+        Err("can't create a unique temp directory for Cycles".into())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ensures the Cycles child process is always killed and reaped on drop.
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
 
 /// The `cycles` binary, if there is one.
 pub fn binary() -> Option<PathBuf> {
@@ -19,31 +65,30 @@ pub fn binary() -> Option<PathBuf> {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("cycles")).find(|p| p.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join("cycles"))
+        .find(|p| p.is_file())
 }
 
 /// Render `scene` with Cycles. `progress(done, total)` follows its samples.
 /// Ok(None) if cancelled.
 pub fn render(scene: &Scene, base: &Path, progress: impl Fn(u32, u32), cancel: &AtomicBool) -> Result<Option<Image>, String> {
     let bin = binary().ok_or("Cycles not found: set RAYS_CYCLES to the `cycles` binary")?;
-    let dir = tempdir()?;
-    let result = run(&bin, &dir, scene, base, progress, cancel);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
-}
-
-fn tempdir() -> Result<PathBuf, String> {
-    use std::sync::atomic::AtomicU64;
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!("rays-cycles-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    Ok(dir)
+    let dir = TempDir::new()?;
+    run(&bin, &dir.0, scene, base, progress, cancel)
 }
 
 fn run(bin: &Path, dir: &Path, scene: &Scene, base: &Path, progress: impl Fn(u32, u32), cancel: &AtomicBool) -> Result<Option<Image>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let s = &scene.settings;
     let usd = dir.join("scene.usdc");
     rays::usd::export(scene, base, &usd)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let exr = dir.join("out.exr");
     let mut child = Command::new(bin)
         .arg("--background")
@@ -55,12 +100,16 @@ fn run(bin: &Path, dir: &Path, scene: &Scene, base: &Path, progress: impl Fn(u32
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("can't run {}: {e}", bin.display()))?;
 
     // Progress lines end in \r: "Progress 01.56   Sample 1/64".
     let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    const MAX_LINE: usize = 4096;
     let (tx, rx) = std::sync::mpsc::channel::<(u32, u32)>();
     let reader = std::thread::spawn(move || {
         let (mut buf, mut line) = ([0u8; 4096], Vec::new());
@@ -74,11 +123,16 @@ fn run(bin: &Path, dir: &Path, scene: &Scene, base: &Path, progress: impl Fn(u32
                         let _ = tx.send(p);
                     }
                     line.clear();
-                } else {
+                } else if line.len() < MAX_LINE {
                     line.push(b);
                 }
             }
         }
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).trim().to_string()
     });
 
     let status = loop {
@@ -86,20 +140,33 @@ fn run(bin: &Path, dir: &Path, scene: &Scene, base: &Path, progress: impl Fn(u32
             progress(done, total);
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(guard);
             let _ = reader.join();
+            let _ = err_reader.join();
             return Ok(None);
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+        match guard.0.as_mut().unwrap().try_wait() {
+            Ok(Some(status)) => {
+                guard.0 = None;
+                break status;
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("Cycles: {e}")),
+            Err(e) => {
+                drop(guard);
+                let _ = reader.join();
+                let _ = err_reader.join();
+                return Err(format!("Cycles: {e}"));
+            }
         }
     };
     let _ = reader.join();
+    let err_out = err_reader.join().unwrap_or_default();
     if !status.success() || !exr.is_file() {
-        return Err(format!("Cycles failed ({status})"));
+        return Err(if err_out.is_empty() {
+            format!("Cycles failed ({status})")
+        } else {
+            format!("Cycles failed ({status}): {err_out}")
+        });
     }
     let img = image::open(&exr).map_err(|e| format!("can't read Cycles' image: {e}"))?.to_rgb32f();
     let (w, h) = img.dimensions();

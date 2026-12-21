@@ -76,13 +76,38 @@ impl Aabb {
         }
         out
     }
+    /// Slab test; returns `(near, far)` intersection interval within `[tmin, tmax]`.
+    /// Handles axis-aligned rays lying on box faces (`0 * inf`) and rejects `NaN`.
+    pub fn slab(&self, o: DVec3, inv_d: DVec3, mut near: f64, mut far: f64) -> Option<(f64, f64)> {
+        if !(o.is_finite() && !inv_d.is_nan()) {
+            return None;
+        }
+        for i in 0..3 {
+            if inv_d[i].is_infinite() {
+                if o[i] < self.min[i] || o[i] > self.max[i] {
+                    return None;
+                }
+                continue;
+            }
+            let a = (self.min[i] - o[i]) * inv_d[i];
+            let b = (self.max[i] - o[i]) * inv_d[i];
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            if lo > near {
+                near = lo;
+            }
+            if hi < far {
+                far = hi;
+            }
+            if near.partial_cmp(&far).is_none_or(|o| o.is_gt()) {
+                return None;
+            }
+        }
+        (near <= far).then_some((near, far))
+    }
+
     /// Slab test; returns entry distance if the ray hits within [tmin, tmax].
     pub fn hit(&self, o: DVec3, inv_d: DVec3, tmin: f64, tmax: f64) -> Option<f64> {
-        let t0 = (self.min - o) * inv_d;
-        let t1 = (self.max - o) * inv_d;
-        let near = t0.min(t1).max_element().max(tmin);
-        let far = t0.max(t1).min_element().min(tmax);
-        (near <= far).then_some(near)
+        self.slab(o, inv_d, tmin, tmax).map(|(near, _)| near)
     }
 }
 
@@ -125,15 +150,23 @@ impl MeshInst {
         Surf { t, n: (self.normal_mat * n).normalize_or(DVec3::Y), mat: self.mat, light: NO_LIGHT }
     }
 
-    /// Pairs up the crossings: right for closed meshes, which are the only
-    /// ones CSG makes sense for.
+    /// Pairs up enter/exit crossings: right for closed meshes, which are the
+    /// only ones CSG makes sense for. Deduplicates shared-edge hits of the
+    /// same orientation so grazing an internal triangle diagonal doesn't invert
+    /// parity or drop the segment.
     fn segs(&self, ray: &Ray, out: &mut Segs) {
         let o = self.to_local.transform_point3(ray.o);
         let d = self.to_local.transform_vector3(ray.d);
-        let hits = self.mesh.line_hits(o, d);
-        for [(t0, n0), (t1, n1)] in hits.as_chunks::<2>().0 {
-            if t1 > t0 {
-                out.push(Seg { enter: self.surf(*t0, *n0), exit: self.surf(*t1, *n1) });
+        let mut open: Option<(f64, DVec3)> = None;
+        for (t, n, enter) in self.mesh.line_crossings(o, d) {
+            if enter {
+                if open.is_none() {
+                    open = Some((t, n));
+                }
+            } else if let Some((t0, n0)) = open.take()
+                && t > t0
+            {
+                out.push(Seg { enter: self.surf(t0, n0), exit: self.surf(t, n) });
             }
         }
     }
@@ -507,15 +540,15 @@ fn cone(o: DVec3, d: DVec3, top: f64, out: &mut [LSeg; 2]) -> usize {
 
 /// Torus in the XZ plane, major radius 1, minor radius `r`.
 fn torus(o: DVec3, d: DVec3, r: f64, out: &mut [LSeg; 2]) -> usize {
-    // Clip to the bounding box first: keeps the polynomial well-conditioned.
+    // Clip to the bounding box and shift the ray origin to its midpoint so
+    // the quartic coefficients stay well-conditioned at any distance.
     let bb = Aabb { min: DVec3::new(-1.0 - r, -r, -1.0 - r), max: DVec3::new(1.0 + r, r, 1.0 + r) };
-    let inv = DVec3::ONE / d;
-    let t0 = (bb.min - o) * inv;
-    let t1 = (bb.max - o) * inv;
-    let (lo, hi) = (t0.min(t1).max_element(), t0.max(t1).min_element());
-    if lo > hi {
+    let Some((lo, hi)) = bb.slab(o, DVec3::ONE / d, -INF, INF) else {
         return 0;
-    }
+    };
+    let shift = 0.5 * (lo + hi);
+    let o = o + d * shift;
+    let (lo, hi) = (lo - shift, hi - shift);
     let a = d.dot(d);
     let b = 2.0 * o.dot(d);
     let c = o.dot(o) + 1.0 - r * r;
@@ -549,7 +582,7 @@ fn torus(o: DVec3, d: DVec3, r: f64, out: &mut [LSeg; 2]) -> usize {
             (true, None) => start = Some(w[0]),
             (false, Some(s)) => {
                 if n < 2 {
-                    out[n] = ls(s, grad(s), w[0], grad(w[0]));
+                    out[n] = ls(s + shift, grad(s), w[0] + shift, grad(w[0]));
                     n += 1;
                 }
                 start = None;
@@ -558,7 +591,7 @@ fn torus(o: DVec3, d: DVec3, r: f64, out: &mut [LSeg; 2]) -> usize {
         }
     }
     if let (Some(s), true) = (start, n < 2) {
-        out[n] = ls(s, grad(s), hi, grad(hi));
+        out[n] = ls(s + shift, grad(s), hi + shift, grad(hi));
         n += 1;
     }
     n
@@ -705,10 +738,17 @@ pub fn combine(op: CsgOp, a: &[Seg], b: &[Seg]) -> Segs {
         let after = inside(ia, ib);
         if !before && after {
             open = Some(surf);
-        } else if before && !after {
-            if let Some(e) = open.take() {
-                // drop zero-length slivers from coincident surfaces
-                if surf.t > e.t {
+        } else if before && !after
+            && let Some(e) = open.take()
+        {
+            // drop zero-length slivers from coincident surfaces, and coalesce
+            // abutting segments so touching unions don't create internal walls
+            if surf.t > e.t {
+                if let Some(prev) = out.last_mut()
+                    && e.t <= prev.exit.t
+                {
+                    prev.exit = surf;
+                } else {
                     out.push(Seg { enter: e, exit: surf });
                 }
             }
@@ -754,5 +794,79 @@ mod tests {
         assert_eq!(r[0].exit.t, 2.0);
         assert_eq!(r[0].exit.n, DVec3::X); // flipped -X of B's entry
         assert_eq!(r[1].enter.t, 3.0);
+    }
+
+    #[test]
+    fn aabb_axis_aligned_face_and_nan() {
+        let bb = Aabb { min: DVec3::new(0.0, 0.0, 0.0), max: DVec3::new(2.0, 2.0, 2.0) };
+        // horizontal ray lying on y = 0 face must hit
+        let o = DVec3::new(-5.0, 0.0, 1.0);
+        let d = DVec3::X;
+        assert_eq!(bb.hit(o, DVec3::ONE / d, 0.0, INF), Some(5.0));
+        // horizontal ray lying on y = 2 face must hit
+        let o2 = DVec3::new(-5.0, 2.0, 1.0);
+        assert_eq!(bb.hit(o2, DVec3::ONE / d, 0.0, INF), Some(5.0));
+        // NaN ray must miss
+        assert_eq!(bb.hit(DVec3::NAN, DVec3::ONE / d, 0.0, INF), None);
+        assert_eq!(bb.hit(o, DVec3::NAN, 0.0, INF), None);
+    }
+
+    #[test]
+    fn distant_torus_and_abutting_union() {
+        // torus viewed from distance 10000 in local units (small ring far away)
+        let mut out = [ls(0.0, DVec3::ZERO, 0.0, DVec3::ZERO); 2];
+        let n = torus(DVec3::new(-10_000.0, 0.0, 0.0), DVec3::X, 0.25, &mut out);
+        assert_eq!(n, 2);
+        assert!((out[0].0 - 9998.75).abs() < 1e-6, "got {}", out[0].0);
+        assert!((out[1].2 - 10001.25).abs() < 1e-6, "got {}", out[1].2);
+
+        // touching union segments coalesce into a single segment with no internal wall
+        let mk = |t0: f64, t1: f64| Seg {
+            enter: Surf { t: t0, n: DVec3::NEG_X, mat: 0, light: NO_LIGHT },
+            exit: Surf { t: t1, n: DVec3::X, mat: 0, light: NO_LIGHT },
+        };
+        let u = combine(CsgOp::Union, &[mk(1.0, 2.0)], &[mk(2.0, 3.0)]);
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].enter.t, u[0].exit.t), (1.0, 3.0));
+    }
+
+    #[test]
+    fn mesh_csg_shared_edge_keeps_segment() {
+        // unit cube [-1, 1]^3: ray through (0, 0, 5) along -Z hits the shared diagonal edge on both faces
+        let mut positions = Vec::new();
+        for i in 0..8 {
+            positions.push([if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 }]);
+        }
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let mut triangles = Vec::new();
+        for [a, b, c, d] in quads {
+            triangles.push([a, b, c]);
+            triangles.push([a, c, d]);
+        }
+        let m = Arc::new(TriMesh::new(&crate::scene::Mesh { positions: positions.clone(), normals: vec![], triangles: triangles.clone() }));
+        let inst = MeshInst { mesh: m, to_local: DMat4::IDENTITY, normal_mat: DMat3::IDENTITY, bounds: Aabb::EMPTY, mat: 0 };
+        let mut segs = Segs::new();
+        inst.segs(&Ray { o: DVec3::new(0.0, 0.0, 5.0), d: -DVec3::Z }, &mut segs);
+        assert_eq!(segs.len(), 1, "expected 1 segment through cube diagonal, got {}", segs.len());
+        assert!((segs[0].enter.t - 4.0).abs() < 1e-12);
+        assert!((segs[0].exit.t - 6.0).abs() < 1e-12);
+
+        // Inside-out (clockwise-wound) cube cut by a sphere must produce valid carved CSG segments
+        let flipped_tris: Vec<[u32; 3]> = triangles.into_iter().map(|[a, b, c]| [a, c, b]).collect();
+        let m_inv = Arc::new(TriMesh::new(&crate::scene::Mesh { positions, normals: vec![], triangles: flipped_tris }));
+        let inst_inv = MeshInst { mesh: m_inv, to_local: DMat4::IDENTITY, normal_mat: DMat3::IDENTITY, bounds: Aabb::EMPTY, mat: 0 };
+        let mut inv_segs = Segs::new();
+        inst_inv.segs(&Ray { o: DVec3::new(0.2, 0.1, 5.0), d: -DVec3::Z }, &mut inv_segs);
+        assert_eq!(inv_segs.len(), 1, "inside-out mesh must not vanish in CSG");
+        assert!((inv_segs[0].enter.t - 4.0).abs() < 1e-12);
+        assert!((inv_segs[0].exit.t - 6.0).abs() < 1e-12);
+        let hole = Seg {
+            enter: Surf { t: 4.5, n: DVec3::Z, mat: 0, light: NO_LIGHT },
+            exit: Surf { t: 5.5, n: DVec3::NEG_Z, mat: 0, light: NO_LIGHT },
+        };
+        let diff = combine(CsgOp::Difference, &inv_segs, &[hole]);
+        assert_eq!(diff.len(), 2);
+        assert!((diff[0].enter.t - 4.0).abs() < 1e-12 && (diff[0].exit.t - 4.5).abs() < 1e-12);
+        assert!((diff[1].enter.t - 5.5).abs() < 1e-12 && (diff[1].exit.t - 6.0).abs() < 1e-12);
     }
 }

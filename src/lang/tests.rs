@@ -952,3 +952,55 @@ fn height_fields() {
     fails("fn f(p) = 0\nheight_field { function f  image \"a.png\"  size <1, 1, 1> }", 2, 16, &["not both"]);
     fails("height_field { image \"a.png\"  resolution 9  size <1, 1, 1> }", 1, 31, &["`resolution` is for function"]);
 }
+
+#[test]
+fn rect_light_side_walls_are_upright() {
+    // Window facing +X: width is horizontal (±Z), height is vertical (+Y), u × v = +X
+    let s = ok("rect_light { center <0, 1, 0>  normal <1, 0, 0>  width 4  height 2 }");
+    let Light::Rect { u, v, .. } = s.lights[0] else { panic!("expected rect light") };
+    assert!(u.y.abs() < 1e-12 && (u.length() - 2.0).abs() < 1e-12, "u={u}");
+    assert!((v - DVec3::new(0.0, 1.0, 0.0)).length() < 1e-12, "v={v}");
+    assert!((u.cross(v).normalize() - DVec3::X).length() < 1e-12);
+}
+
+#[test]
+fn lowering_and_eval_edge_cases() {
+    // torus zero normal rejected instead of panicking/NaN
+    fails("torus { normal <0, 0, 0> }", 1, 1, &["torus normal"]);
+
+    // MeshCache must not skip validation on invalid child meshes
+    fails(
+        "let m = mesh { vertex <0,0,0>  vertex <1,0,0>  vertex <0,1,0>  triangle <0,1,2> }\nmesh { m {} }\nmesh { m { material gold } }",
+        3,
+        12,
+        &["can't have its own material"],
+    );
+
+    // Mirrored child mesh flips triangle winding to preserve outward normal
+    let s = ok(
+        "let m = mesh { vertex <0,0,0>  vertex <1,0,0>  vertex <0,1,0>  triangle <0,1,2> }\nmesh { m { scale <-1, 1, 1> } }",
+    );
+    let m = &s.meshes[0];
+    let p = |i: u32| glam::Vec3::from(m.positions[i as usize]);
+    let [a, b, c] = m.triangles[0];
+    // original triangle had normal +Z; mirrored in X has flipped winding so normal stays +Z
+    assert!((p(b) - p(a)).cross(p(c) - p(a)).z > 0.0);
+
+    // Re-entrant trace(isosurface, ...) inside a runtime function doesn't panic
+    let s = ok(
+        "fn inner(q) = length(q) - 1\nfn outer(p) = p.x + trace(isosurface { function inner }, <0, 5, 0>, <0, -1, 0>).distance\nisosurface { function outer }",
+    );
+    assert_eq!(s.objects.len(), 1);
+
+    // Massive loop range doesn't overflow i64 or bypass the 1M cap
+    fails("for i in -1e20..1e20 {}", 1, 1, &["million"]);
+    fails("for i in (0 / 0)..10 {}", 1, 1, &["finite"]);
+
+    // NaN/fractional index rejected; string != works
+    fails("let x = [1, 2][0 / 0]", 1, 16, &["whole number"]);
+    let s = ok(r#"if "a" != "b" { sphere {} }"#);
+    assert_eq!(s.objects.len(), 1);
+
+    // NaN constant folded in material property function rejected
+    fails("fn bad(p) = 0 / 0\nsphere { material { roughness bad } }", 2, 21, &["non-finite"]);
+}

@@ -101,13 +101,13 @@ impl Iso {
     fn search(&self, ray: &Ray, tmin: f64, tmax: f64, mut event: impl FnMut(bool, Surf) -> bool) {
         let o = self.to_local.transform_point3(ray.o);
         let d = self.to_local.transform_vector3(ray.d);
-        // clip to the box
-        let inv = d.recip();
-        let (t0, t1) = ((self.lo - o) * inv, (self.hi - o) * inv);
-        let (enter, exit) = (t0.min(t1).max_element(), t0.max(t1).min_element());
+        // clip to the box (NaN-safe, handles axis-aligned rays on box faces)
+        let bb = Aabb { min: self.lo, max: self.hi };
+        let Some((enter, exit)) = bb.slab(o, d.recip(), -f64::INFINITY, f64::INFINITY) else {
+            return;
+        };
         let (a, b) = (enter.max(tmin), exit.min(tmax));
         if a.partial_cmp(&b) != Some(std::cmp::Ordering::Less) {
-            // misses the box, or NaN from a degenerate ray
             return;
         }
         // the box face the ray crosses, for normals where the box clips
@@ -131,7 +131,7 @@ impl Iso {
         let start = self.surf(a, if enter >= tmin { face(a) } else { -d });
         let end = self.surf(b, if exit <= tmax { face(b) } else { d });
 
-        let eps = RESOLUTION * (self.hi - self.lo).length() / d.length();
+        let eps = (RESOLUTION * (self.hi - self.lo).length() / d.length()).max(f64::MIN_POSITIVE);
         let mut first = true;
         let mut at = |u: f64| {
             let s = if first { start } else { self.surf(u, -d) };
@@ -153,9 +153,11 @@ impl Iso {
             }
             if v - u > eps {
                 let m = 0.5 * (u + v);
-                stack.push((m, v));
-                stack.push((u, m));
-                continue;
+                if m > u && m < v {
+                    stack.push((m, v));
+                    stack.push((u, m));
+                    continue;
+                }
             }
             // a small stretch that may hold the surface
             let (gu, gv) = (self.g(pu), self.g(pv));

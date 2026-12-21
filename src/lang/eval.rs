@@ -186,6 +186,21 @@ pub struct Evaluator {
     depth: usize,
     /// Shapes already prepared for `trace`, by identity.
     traced: HashMap<*const Block, (Rc<Block>, crate::render::world::World)>,
+    /// Frames that hold `fn` declarations (which reference their own frame);
+    /// cleared once lowering finishes so `Rc` cycles don't leak.
+    fn_frames: Vec<Rc<RefCell<HashMap<String, Value>>>>,
+}
+
+/// Drops `Rc<RefCell<...>>` cycles created by `fn` declarations once lowering
+/// is done using any runtime functions in the evaluated `Block`.
+pub struct ScopeCleanup(Vec<Rc<RefCell<HashMap<String, Value>>>>);
+
+impl Drop for ScopeCleanup {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            f.borrow_mut().clear();
+        }
+    }
 }
 
 impl Default for Evaluator {
@@ -194,13 +209,23 @@ impl Default for Evaluator {
     }
 }
 
-/// Evaluate a whole file into the top-level `scene` block.
-pub fn eval_program(stmts: &[Stmt], prelude: Env) -> Result<Block, Error> {
+/// Evaluate a whole file into the top-level `scene` block, returning a guard
+/// that breaks closure `Rc` cycles when dropped (drop after lowering).
+pub fn eval_program_scoped(stmts: &[Stmt], prelude: Env) -> Result<(Block, ScopeCleanup), Error> {
     let mut ev = Evaluator::new();
     let mut env = prelude.child();
     let mut items = Vec::new();
-    ev.body(stmts, &mut env, &mut items)?;
-    Ok(Block { kind: "scene".into(), items: Items::new(items), span: Span { line: 1, col: 1 } })
+    let res = ev.body(stmts, &mut env, &mut items);
+    let cleanup = ScopeCleanup(ev.fn_frames);
+    res?;
+    Ok((Block { kind: "scene".into(), items: Items::new(items), span: Span { line: 1, col: 1 } }, cleanup))
+}
+
+/// Evaluate a whole file into the top-level `scene` block.
+pub fn eval_program(stmts: &[Stmt], prelude: Env) -> Result<Block, Error> {
+    let (block, cleanup) = eval_program_scoped(stmts, prelude)?;
+    std::mem::forget(cleanup);
+    Ok(block)
 }
 
 /// The built-in environment: constants and material presets, themselves
@@ -236,7 +261,7 @@ fn vec3(v: &Value, span: Span, what: &str) -> Result<DVec3, Error> {
 
 impl Evaluator {
     pub fn new() -> Evaluator {
-        Evaluator { depth: 0, traced: HashMap::new() }
+        Evaluator { depth: 0, traced: HashMap::new(), fn_frames: Vec::new() }
     }
 
     /// `trace(shape, from, direction)`: the first place a ray hits `shape`,
@@ -322,6 +347,9 @@ impl Evaluator {
                     body: body.clone(),
                     env: env.child(),
                 });
+                if let Some(frame) = env.frames.last() {
+                    self.fn_frames.push(frame.clone());
+                }
                 env.set(name.clone(), Value::Func(f));
             }
             Stmt::For { var, iter, body, span } => {
@@ -329,10 +357,17 @@ impl Evaluator {
                     ForIter::Range(a, b) => {
                         let a = num(&self.expr(a, env)?, *span, "range start")?;
                         let b = num(&self.expr(b, env)?, *span, "range end")?;
-                        let (a, b) = (a.round() as i64, b.round() as i64);
-                        if b - a > 1_000_000 {
+                        if !a.is_finite() || !b.is_finite() {
+                            return Err(Error::new(*span, "range bounds must be finite numbers"));
+                        }
+                        let (ar, br) = (a.round(), b.round());
+                        if br - ar > 1_000_000.0 {
                             return Err(Error::new(*span, "loop has more than a million iterations"));
                         }
+                        if ar < i64::MIN as f64 || br > i64::MAX as f64 {
+                            return Err(Error::new(*span, "range bounds are out of integer range"));
+                        }
+                        let (a, b) = (ar as i64, br as i64);
                         (a..b).map(|i| Value::Num(i as f64)).collect()
                     }
                     ForIter::Each(e) => match self.expr(e, env)? {
@@ -473,8 +508,11 @@ impl Evaluator {
             }
             ExprKind::Index(base, idx) => {
                 let b = self.expr(base, env)?;
-                let i = num(&self.expr(idx, env)?, idx.span, "index")?;
-                let i = i as i64;
+                let raw = num(&self.expr(idx, env)?, idx.span, "index")?;
+                if !raw.is_finite() || raw.fract() != 0.0 || raw < i64::MIN as f64 || raw > i64::MAX as f64 {
+                    return Err(Error::new(idx.span, format!("index must be a whole number, got {raw}")));
+                }
+                let i = raw as i64;
                 match &b {
                     Value::List(l) => {
                         let n = l.len() as i64;
@@ -632,6 +670,7 @@ fn binary(op: BinOp, x: Value, y: Value, span: Span) -> Result<Value, Error> {
         (Bool(a), Bool(b)) if op == BinOp::Ne => Bool(a != b),
         (Str(a), Str(b)) if op == BinOp::Add => Str(format!("{a}{b}").into()),
         (Str(a), Str(b)) if op == BinOp::Eq => Bool(a == b),
+        (Str(a), Str(b)) if op == BinOp::Ne => Bool(a != b),
         (List(a), List(b)) if op == BinOp::Add => {
             let mut v = a.as_ref().clone();
             v.extend(b.iter().cloned());

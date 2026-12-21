@@ -519,6 +519,9 @@ impl<'a> GpuRenderer<'a> {
         let (w, h) = (self.scene.settings.width, self.scene.settings.height);
         let total = self.scene.settings.samples.max(1);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut clear = self.device.create_command_encoder(&Default::default());
+        clear.clear_buffer(&self.accum, 0, None);
+        self.queue.submit([clear.finish()]);
         let mut shown = Instant::now();
         for i in 0..total {
             if cancel.load(Ordering::Relaxed) {
@@ -569,8 +572,12 @@ impl<'a> GpuRenderer<'a> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.accum, 0, &readback, 0, size);
         self.queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU: {e}"))?;
+        rx.recv().map_err(|_| "GPU readback cancelled".to_string())?.map_err(|e| format!("GPU map failed: {e}"))?;
         let data = readback.slice(..).get_mapped_range();
         let sums: &[[f32; 4]] = bytemuck::cast_slice(&data);
         // samples whose radiance wasn't finite were dropped; average the rest

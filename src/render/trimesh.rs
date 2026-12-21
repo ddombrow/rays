@@ -15,6 +15,8 @@ pub struct TriMesh {
     normals: Vec<DVec3>,
     tris: Vec<[u32; 3]>,
     bvh: Bvh,
+    /// True when the mesh's signed volume is negative (clockwise / inside-out winding).
+    inside_out: bool,
     pub bounds: Aabb,
 }
 
@@ -26,22 +28,25 @@ impl TriMesh {
         let v3 = |p: &[f32; 3]| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
         let positions: Vec<DVec3> = m.positions.iter().map(v3).collect();
         let normals: Vec<DVec3> = m.normals.iter().map(v3).collect();
+        let mut signed_vol = 0.0;
         let mut items: Vec<(u32, Aabb)> = m
             .triangles
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 let [a, b, c] = t.map(|k| positions[k as usize]);
+                signed_vol += a.dot(b.cross(c));
                 (i as u32, Aabb { min: a.min(b).min(c), max: a.max(b).max(c) })
             })
             .collect();
         let bvh = Bvh::new(&mut items);
-        TriMesh { bounds: bvh.bounds(), positions, normals, tris: m.triangles.clone(), bvh }
+        TriMesh { bounds: bvh.bounds(), positions, normals, tris: m.triangles.clone(), bvh, inside_out: signed_vol < 0.0 }
     }
 
-    /// Möller–Trumbore; two-sided. Returns (t, u, v).
+    /// Möller–Trumbore; two-sided. Returns `(t, u, v, enter)`, where `enter`
+    /// is true when crossing from outside to inside (CCW outward winding).
     #[inline]
-    fn hit_tri(&self, i: u32, o: DVec3, d: DVec3, tmin: f64, tmax: f64) -> Option<(f64, f64, f64)> {
+    fn hit_tri(&self, i: u32, o: DVec3, d: DVec3, tmin: f64, tmax: f64) -> Option<(f64, f64, f64, bool)> {
         let [a, b, c] = self.tris[i as usize];
         let v0 = self.positions[a as usize];
         let e1 = self.positions[b as usize] - v0;
@@ -63,7 +68,7 @@ impl TriMesh {
             return None;
         }
         let t = e2.dot(qv) * inv;
-        (t > tmin && t < tmax).then_some((t, u, v))
+        (t > tmin && t < tmax).then_some((t, u, v, det > 0.0))
     }
 
     /// Outward normal in mesh space (not normalized).
@@ -89,7 +94,7 @@ impl TriMesh {
     pub fn first_hit(&self, o: DVec3, d: DVec3, tmin: f64, tmax: f64) -> Option<(f64, DVec3)> {
         let mut best: Option<(f64, u32, f64, f64)> = None;
         self.bvh.traverse(o, DVec3::ONE / d, tmin, tmax, |i, tmax| {
-            if let Some((t, u, v)) = self.hit_tri(i, o, d, tmin, *tmax) {
+            if let Some((t, u, v, _)) = self.hit_tri(i, o, d, tmin, *tmax) {
                 *tmax = t;
                 best = Some((t, i, u, v));
             }
@@ -98,18 +103,23 @@ impl TriMesh {
         best.map(|(t, i, u, v)| (t, self.normal(i, u, v)))
     }
 
-    /// Every crossing along the whole line, sorted.
-    pub fn line_hits(&self, o: DVec3, d: DVec3) -> LineHits {
-        let mut out = LineHits::new();
+    /// Every crossing along the whole line, sorted: `(t, normal, enter)`.
+    pub fn line_crossings(&self, o: DVec3, d: DVec3) -> SmallVec<[(f64, DVec3, bool); 8]> {
+        let mut out: SmallVec<[(f64, DVec3, bool); 8]> = SmallVec::new();
         let inf = f64::INFINITY;
         self.bvh.traverse(o, DVec3::ONE / d, -inf, inf, |i, _| {
-            if let Some((t, u, v)) = self.hit_tri(i, o, d, -inf, inf) {
-                out.push((t, self.normal(i, u, v)));
+            if let Some((t, u, v, enter)) = self.hit_tri(i, o, d, -inf, inf) {
+                out.push((t, self.normal(i, u, v), enter ^ self.inside_out));
             }
             false
         });
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
+    }
+
+    /// Every crossing along the whole line, sorted.
+    pub fn line_hits(&self, o: DVec3, d: DVec3) -> LineHits {
+        self.line_crossings(o, d).into_iter().map(|(t, n, _)| (t, n)).collect()
     }
 }
 

@@ -7,7 +7,7 @@
 use glam::DVec3;
 use std::f64::consts::PI;
 
-use super::sampling::{cosine_hemisphere, luminance, to_world, Rng};
+use super::sampling::{basis, cosine_hemisphere, luminance, to_world, Rng};
 use crate::scene::Material;
 
 pub struct Bsdf {
@@ -87,14 +87,24 @@ fn ggx_g1(n_v: f64, a2: f64) -> f64 {
     2.0 * n_v / (n_v + (a2 + (1.0 - a2) * n_v * n_v).sqrt())
 }
 
-/// Sample a GGX microfacet normal around `n` with pdf D(h)·(n·h).
-fn sample_ggx(n: DVec3, alpha: f64, u: (f64, f64)) -> DVec3 {
-    let a2 = alpha * alpha;
-    let cos2 = (1.0 - u.0) / (1.0 + (a2 - 1.0) * u.0);
-    let cos_t = cos2.sqrt();
-    let sin_t = (1.0 - cos2).max(0.0).sqrt();
+/// Sample a GGX visible microfacet normal around `n` for viewer `wo`
+/// (Heitz 2018, "Sampling the GGX Distribution of Visible Normals"),
+/// with pdf G1(wo)·max(0, wo·h)·D(h) / (n·wo).
+fn sample_ggx_vndf(n: DVec3, wo: DVec3, alpha: f64, u: (f64, f64)) -> DVec3 {
+    let (t, b) = basis(n);
+    let v = DVec3::new(wo.dot(t), wo.dot(b), wo.dot(n).max(1e-6));
+    let vh = DVec3::new(alpha * v.x, alpha * v.y, v.z).normalize();
+    let lensq = vh.x * vh.x + vh.y * vh.y;
+    let t1 = if lensq > 0.0 { DVec3::new(-vh.y, vh.x, 0.0) / lensq.sqrt() } else { DVec3::X };
+    let t2 = vh.cross(t1);
+    let r = u.0.sqrt();
     let phi = 2.0 * PI * u.1;
-    to_world(DVec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t), n)
+    let p1 = r * phi.cos();
+    let s = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * r * phi.sin();
+    let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
+    let ne = DVec3::new(alpha * nh.x, alpha * nh.y, nh.z.max(0.0)).normalize();
+    (t * ne.x + b * ne.y + n * ne.z).normalize()
 }
 
 fn reflect(v: DVec3, n: DVec3) -> DVec3 {
@@ -146,7 +156,7 @@ impl Bsdf {
 
     /// Whether any part of this BSDF can be usefully light-sampled.
     pub fn has_smooth_lobes(&self) -> bool {
-        self.p_trans < 1.0
+        self.p_trans < 1.0 && (!self.spec_is_delta() || (1.0 - self.metallic) * (1.0 - self.transmission) > 0.0)
     }
 
     fn spec_is_delta(&self) -> bool {
@@ -178,10 +188,11 @@ impl Bsdf {
             let v_h = wo.dot(h).max(1e-9);
             let a2 = self.alpha * self.alpha;
             let d = ggx_d(n_h, a2);
-            let g = ggx_g1(n_v, a2) * ggx_g1(n_l, a2);
+            let g1_v = ggx_g1(n_v, a2);
+            let g = g1_v * ggx_g1(n_l, a2);
             let fr = schlick(DVec3::splat(0.04).lerp(self.albedo, self.metallic), v_h);
             f += fr * (w_opaque * d * g / (4.0 * n_v));
-            pdf += p_opaque * self.p_spec * d * n_h / (4.0 * v_h);
+            pdf += p_opaque * self.p_spec * g1_v * d / (4.0 * n_v);
         }
         (f, pdf)
     }
@@ -195,9 +206,8 @@ impl Bsdf {
         let w_opaque = 1.0 - (1.0 - self.metallic) * self.transmission;
         let u = (u - self.p_trans) / p_opaque;
         let wi = if u < self.p_spec {
-            let h = sample_ggx(self.n, self.alpha.max(1e-6), rng.f2());
-            let wi = reflect(wo, h);
             if self.spec_is_delta() {
+                let wi = reflect(wo, self.n);
                 let n_l = self.n.dot(wi);
                 if n_l <= 0.0 || self.ng.dot(wi) <= 0.0 {
                     return None;
@@ -205,7 +215,8 @@ impl Bsdf {
                 let fr = schlick(DVec3::splat(0.04).lerp(self.albedo, self.metallic), wo.dot(self.n).max(0.0));
                 return Some(Sample { wi, weight: fr * (w_opaque / (p_opaque * self.p_spec)), pdf: 0.0, delta: true });
             }
-            wi
+            let h = sample_ggx_vndf(self.n, wo, self.alpha, rng.f2());
+            reflect(wo, h)
         } else {
             to_world(cosine_hemisphere(rng.f2()), self.n)
         };
@@ -219,7 +230,7 @@ impl Bsdf {
     /// Glass: Fresnel-weighted choice of reflection or refraction about a
     /// (possibly rough) microfacet normal. Treated as a delta lobe.
     fn sample_dielectric(&self, wo: DVec3, rng: &mut Rng) -> Option<Sample> {
-        let h = if self.alpha < DELTA_ALPHA { self.n } else { sample_ggx(self.n, self.alpha, rng.f2()) };
+        let h = if self.alpha < DELTA_ALPHA { self.n } else { sample_ggx_vndf(self.n, wo, self.alpha, rng.f2()) };
         let cos_i = wo.dot(h);
         if cos_i <= 0.0 {
             return None;
@@ -234,13 +245,13 @@ impl Bsdf {
             let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
             (-wo / self.eta + (cos_i / self.eta - cos_t) * h, self.albedo)
         };
-        // reflections stay outside the real surface, refractions go in
-        if (self.ng.dot(wi) > 0.0) != reflected {
+        // reflections stay outside the surface, refractions go in
+        if (self.ng.dot(wi) > 0.0) != reflected || (self.n.dot(wi) > 0.0) != reflected {
             return None;
         }
         let mut weight = tint;
         if self.alpha >= DELTA_ALPHA {
-            // microfacet shadowing for the sampled direction
+            // VNDF sampling cancels G1(wo)·D(h)·|wo·h|/(n·wo), leaving G1(wi)
             let n_l = self.n.dot(wi).abs();
             weight *= ggx_g1(n_l.max(1e-6), a2);
         }
@@ -266,5 +277,52 @@ mod tests {
         let steep = bump_normal(n, DVec3::new(0.0, 0.0, 100.0), wo);
         assert!(steep.dot(wo) > 0.04);
         assert_eq!(bump_normal(n, DVec3::NAN, wo), n);
+    }
+
+    #[test]
+    fn rough_metal_and_glass_conserve_energy() {
+        let mut rng = Rng::new(42, 1);
+        let n = DVec3::Y;
+        for &theta in &[0.1_f64, 0.7, 1.35] {
+            let wo = DVec3::new(theta.sin(), theta.cos(), 0.0);
+            // Rough white metal: single-scatter directional albedo stays in (0, 1]
+            let metal = Material {
+                color: crate::scene::ColorSource::Solid { color: DVec3::ONE },
+                metallic: 1.0,
+                roughness: 0.5,
+                ..Material::default()
+            };
+            let bm = Bsdf::new(&metal, DVec3::ZERO, n, wo);
+            let mut sum = 0.0;
+            let samples = 20_000;
+            for _ in 0..samples {
+                if let Some(s) = bm.sample(wo, &mut rng) {
+                    assert!(s.weight.x.is_finite() && s.weight.x >= 0.0);
+                    sum += s.weight.x;
+                }
+            }
+            let mean = sum / samples as f64;
+            assert!(mean > 0.5 && mean <= 1.02, "metal theta={theta} mean={mean}");
+
+            // Rough clear glass: VNDF sampling weight stays unbiased (<= 1, never drops to 0 at grazing)
+            let glass = Material {
+                color: crate::scene::ColorSource::Solid { color: DVec3::ONE },
+                metallic: 0.0,
+                roughness: 0.4,
+                transmission: 1.0,
+                ior: 1.5,
+                ..Material::default()
+            };
+            let bg = Bsdf::new(&glass, DVec3::ZERO, n, wo);
+            let mut gsum = 0.0;
+            for _ in 0..samples {
+                if let Some(s) = bg.sample(wo, &mut rng) {
+                    assert!(s.weight.x.is_finite() && s.weight.x >= 0.0 && s.weight.x <= 1.0 + 1e-9);
+                    gsum += s.weight.x;
+                }
+            }
+            let gmean = gsum / samples as f64;
+            assert!(gmean > 0.65 && gmean <= 1.02, "glass theta={theta} gmean={gmean}");
+        }
     }
 }

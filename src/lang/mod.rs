@@ -41,9 +41,23 @@ pub fn compile_in(src: &str, dir: &std::path::Path) -> Result<Scene, Error> {
     })
 }
 
+/// Compile a scene read from a file in `dir`, restricting relative image paths
+/// (height fields) to remain inside `root`.
+pub fn compile_in_sandbox(src: &str, dir: &std::path::Path, root: &std::path::Path) -> Result<Scene, Error> {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || {
+            lower::with_scene_dir(dir, || lower::with_scene_root(root, || compile_here(src)))
+        });
+        match worker.expect("can start a thread").join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 fn compile_here(src: &str) -> Result<Scene, Error> {
     let toks = lexer::lex(src)?;
     let stmts = parser::parse(toks)?;
-    let root = eval::eval_program(&stmts, eval::prelude())?;
+    let (root, _cleanup) = eval::eval_program_scoped(&stmts, eval::prelude())?;
     lower::lower(&root)
 }

@@ -378,8 +378,15 @@ impl Dual {
         g[axis] = 1.0;
         Dual { v, g }
     }
+    fn scale(g: DVec3, dv: f64) -> DVec3 {
+        DVec3::new(
+            if g.x == 0.0 { 0.0 } else { g.x * dv },
+            if g.y == 0.0 { 0.0 } else { g.y * dv },
+            if g.z == 0.0 { 0.0 } else { g.z * dv },
+        )
+    }
     fn chain(self, v: f64, dv: f64) -> Dual {
-        Dual { v, g: self.g * dv }
+        Dual { v, g: Self::scale(self.g, dv) }
     }
     fn flat(v: f64) -> Dual {
         Dual { v, g: DVec3::ZERO }
@@ -403,17 +410,23 @@ impl Arith for Dual {
         Dual { v: self.v / o.v, g: (self.g * o.v - o.g * self.v) / (o.v * o.v) }
     }
     fn rem(self, o: Self) -> Self {
-        let k = (self.v / o.v).floor();
-        Dual { v: self.v.rem_euclid(o.v), g: self.g - o.g * k }
+        let k = (self.v / o.v.abs()).floor();
+        Dual { v: self.v.rem_euclid(o.v), g: self.g - Self::scale(o.g, k * o.v.signum()) }
     }
     fn pow(self, o: Self) -> Self {
         let v = self.v.powf(o.v);
         let da = if o.v == 0.0 { 0.0 } else { o.v * self.v.powf(o.v - 1.0) };
         let db = if self.v > 0.0 { v * self.v.ln() } else { 0.0 };
-        Dual { v, g: self.g * da + o.g * db }
+        Dual { v, g: Self::scale(self.g, da) + Self::scale(o.g, db) }
     }
     fn powi(self, n: i32) -> Self {
-        let d = if n == 0 { 0.0 } else { n as f64 * self.v.powi(n - 1) };
+        let d = if n == 0 {
+            0.0
+        } else if n == i32::MIN {
+            (n as f64) * self.v.powf(n as f64 - 1.0)
+        } else {
+            n as f64 * self.v.powi(n - 1)
+        };
         self.chain(self.v.powi(n), d)
     }
     fn atan2(self, x: Self) -> Self {
@@ -422,10 +435,10 @@ impl Arith for Dual {
         Dual { v: self.v.atan2(x.v), g }
     }
     fn min(self, o: Self) -> Self {
-        if self.v <= o.v { self } else { o }
+        if self.v <= o.v || o.v.is_nan() { self } else { o }
     }
     fn max(self, o: Self) -> Self {
-        if self.v >= o.v { self } else { o }
+        if self.v >= o.v || o.v.is_nan() { self } else { o }
     }
     fn lt(self, o: Self) -> Self {
         Dual::flat(self.v.lt(o.v))
@@ -521,6 +534,9 @@ impl Interval {
         self.lo <= v && v <= self.hi
     }
     fn hull(self, o: Interval) -> Interval {
+        if self.lo.is_nan() || self.hi.is_nan() || o.lo.is_nan() || o.hi.is_nan() {
+            return ENTIRE;
+        }
         Interval { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
     }
     /// Apply a non-decreasing function.
@@ -568,7 +584,7 @@ pub const NOISE_MAX: f64 = 1.1;
 
 impl Arith for Interval {
     fn konst(c: f64) -> Self {
-        Interval::point(c)
+        if c.is_nan() { ENTIRE } else { Interval::point(c) }
     }
     fn add(self, o: Self) -> Self {
         Interval { lo: self.lo + o.lo, hi: self.hi + o.hi }.sane()
@@ -590,15 +606,17 @@ impl Arith for Interval {
         self.mul(Interval::new(1.0 / o.lo, 1.0 / o.hi))
     }
     fn rem(self, o: Self) -> Self {
-        if o.lo == o.hi && o.lo > 0.0 {
+        if o.lo == o.hi && o.lo > 0.0 && o.lo.is_finite() {
             let c = o.lo;
-            let k = (self.lo / c).floor();
-            if (self.hi / c).floor() == k {
-                return Interval { lo: self.lo - k * c, hi: self.hi - k * c }.sane();
+            if self.lo.is_finite() && self.hi.is_finite() && (self.hi - self.lo) < c * (1.0 - 1e-12) {
+                let (r0, r1) = (self.lo.rem_euclid(c), self.hi.rem_euclid(c));
+                if r0 <= r1 {
+                    return Interval { lo: r0, hi: r1 };
+                }
             }
             return Interval { lo: 0.0, hi: c };
         }
-        if o.lo > 0.0 { Interval { lo: 0.0, hi: o.hi } } else { ENTIRE }
+        if o.lo > 0.0 && o.hi.is_finite() { Interval { lo: 0.0, hi: o.hi } } else { ENTIRE }
     }
     fn pow(self, o: Self) -> Self {
         if self.lo > 0.0 {
@@ -617,6 +635,9 @@ impl Arith for Interval {
             return Interval::point(1.0);
         }
         if n < 0 {
+            if n == i32::MIN {
+                return ENTIRE;
+            }
             return Interval::point(1.0).div(self.powi(-n));
         }
         let (a, b) = (self.lo.powi(n), self.hi.powi(n));
@@ -637,9 +658,15 @@ impl Arith for Interval {
         Interval { lo: -PI, hi: PI }
     }
     fn min(self, o: Self) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() || o.lo.is_nan() || o.hi.is_nan() {
+            return ENTIRE;
+        }
         Interval { lo: self.lo.min(o.lo), hi: self.hi.min(o.hi) }
     }
     fn max(self, o: Self) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() || o.lo.is_nan() || o.hi.is_nan() {
+            return ENTIRE;
+        }
         Interval { lo: self.lo.max(o.lo), hi: self.hi.max(o.hi) }
     }
     fn lt(self, o: Self) -> Self {
@@ -670,7 +697,7 @@ impl Arith for Interval {
         }
     }
     fn select(self, a: Self, b: Self) -> Self {
-        if !self.contains(0.0) && !self.lo.is_nan() {
+        if !self.contains(0.0) && !self.lo.is_nan() && !self.hi.is_nan() {
             a
         } else if self.lo == 0.0 && self.hi == 0.0 {
             b
@@ -688,25 +715,32 @@ impl Arith for Interval {
         sin_range(self.add(Interval::point(std::f64::consts::FRAC_PI_2)))
     }
     fn tan(self) -> Self {
-        use std::f64::consts::{FRAC_PI_2, PI};
-        // a pole at π/2 + kπ inside?
-        let k = ((self.lo - FRAC_PI_2) / PI).ceil();
-        if !(self.width() < PI) || FRAC_PI_2 + k * PI <= self.hi {
+        if !(self.width() < std::f64::consts::PI) {
             return ENTIRE;
         }
-        self.up(f64::tan)
+        let (a, b) = (self.lo.tan(), self.hi.tan());
+        if !(a <= b) { ENTIRE } else { Interval { lo: a, hi: b } }
     }
     fn asin(self) -> Self {
-        self.up(|v| v.clamp(-1.0, 1.0).asin())
+        if !(self.lo >= -1.0 && self.hi <= 1.0) {
+            return ENTIRE;
+        }
+        self.up(f64::asin)
     }
     fn acos(self) -> Self {
-        Interval { lo: self.hi.clamp(-1.0, 1.0).acos(), hi: self.lo.clamp(-1.0, 1.0).acos() }
+        if !(self.lo >= -1.0 && self.hi <= 1.0) {
+            return ENTIRE;
+        }
+        Interval { lo: self.hi.acos(), hi: self.lo.acos() }
     }
     fn atan(self) -> Self {
         self.up(f64::atan)
     }
     fn sqrt(self) -> Self {
-        self.up(|v| v.max(0.0).sqrt())
+        if !(self.lo >= 0.0) {
+            return ENTIRE;
+        }
+        self.up(f64::sqrt)
     }
     fn abs(self) -> Self {
         if self.lo >= 0.0 {
@@ -730,7 +764,10 @@ impl Arith for Interval {
         self.up(f64::exp)
     }
     fn ln(self) -> Self {
-        self.up(|v| v.max(0.0).ln())
+        if !(self.lo > 0.0) {
+            return ENTIRE;
+        }
+        self.up(f64::ln)
     }
     fn noise(x: Self, y: Self, z: Self) -> Self {
         let lo = DVec3::new(x.lo, y.lo, z.lo);
@@ -738,11 +775,17 @@ impl Arith for Interval {
         if !(lo.is_finite() && hi.is_finite()) {
             return Interval { lo: -NOISE_MAX, hi: NOISE_MAX };
         }
+        // `noise` has a correction jump at |p_i| = 1e6
+        for a in 0..3 {
+            if (lo[a] < 1e6 && hi[a] >= 1e6) || (lo[a] <= -1e6 && hi[a] > -1e6) {
+                return Interval { lo: -NOISE_MAX, hi: NOISE_MAX };
+            }
+        }
         let r = 0.5 * (hi - lo).element_sum() * NOISE_SLOPE;
         if r >= NOISE_MAX {
             return Interval { lo: -NOISE_MAX, hi: NOISE_MAX };
         }
-        let v = noise(0.5 * (lo + hi)).0;
+        let v = noise(0.5 * lo + 0.5 * hi).0;
         Interval { lo: (v - r).max(-NOISE_MAX), hi: (v + r).min(NOISE_MAX) }
     }
     fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
@@ -1109,5 +1152,40 @@ mod tests {
         }
         assert!(worst.max_element() < NOISE_SLOPE, "measured slopes {worst}");
         assert!(worst.min_element() > 1.0, "noise should not be flat: {worst}");
+    }
+
+    #[test]
+    fn interval_and_dual_edge_cases() {
+        // out-of-domain sqrt/ln/asin/acos return ENTIRE (never clamp to valid values)
+        let neg = Interval { lo: -2.0, hi: -1.0 };
+        assert!(neg.sqrt().may_be_zero() && neg.sqrt().hi.is_infinite());
+        assert!(neg.ln().hi.is_infinite());
+        assert!(Interval { lo: -2.0, hi: 2.0 }.asin().hi.is_infinite());
+        assert!(Interval { lo: -2.0, hi: 2.0 }.acos().hi.is_infinite());
+
+        // rem near exact multiple of 0.1 must contain rem_euclid(2.0, 0.1) ≈ 0.1
+        let r = Interval { lo: 2.0, hi: 2.0001 }.rem(Interval::point(0.1));
+        assert!(r.contains(2.0_f64.rem_euclid(0.1)), "rem interval {r:?} missed 2.0 % 0.1");
+        assert!(r.contains(2.0001_f64.rem_euclid(0.1)));
+
+        // tan across pole at k = -19 must not return inverted lo > hi
+        let t = Interval { lo: -58.11946409141118, hi: -58.119464091411174 }.tan();
+        assert!(t.lo <= t.hi, "inverted tan interval: {t:?}");
+
+        // noise across |p| = 1e6 jump stays sound
+        let n = Interval::noise(Interval { lo: 1e6 - 0.01, hi: 1e6 + 0.01 }, Interval::point(0.3), Interval::point(0.4));
+        assert!(n.contains(noise(DVec3::new(1e6 - 0.005, 0.3, 0.4)).0));
+        assert!(n.contains(noise(DVec3::new(1e6 + 0.005, 0.3, 0.4)).0));
+
+        // Dual::rem with negative divisor matches finite difference
+        let f = |a: f64, b: f64| a.rem_euclid(b);
+        let d = Dual::var(1.0, 0).rem(Dual::var(-3.0, 1));
+        let h = 1e-6;
+        let db = (f(1.0, -3.0 + h) - f(1.0, -3.0 - h)) / (2.0 * h);
+        assert!((d.g.y - db).abs() < 1e-6, "Dual::rem grad y = {}, want {db}", d.g.y);
+
+        // Dual::pow at x = 0 doesn't create NaN in unrelated gradient axes
+        let dp = Dual::var(0.0, 0).pow(Dual::konst(0.5));
+        assert!(!dp.g.y.is_nan() && !dp.g.z.is_nan(), "got {:?}", dp.g);
     }
 }
