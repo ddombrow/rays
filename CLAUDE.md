@@ -23,6 +23,17 @@ the result and iterate.
   they share geometry like any mesh; so does `patch` (Bézier), and so does
   `height_field` (image or function → grid; images are read at lowering,
   relative to the scene's folder: `lang::compile_in`).
+- `src/texture.rs` — images for `image(file, u, v)`: Cycles' Image Texture
+  sampling (Linear, Repeat, rows from the bottom, values as stored),
+  with derivatives for `Dual`.
+- `src/displace.rs` — displacement (`displace f`): `bake` turns objects
+  whose materials displace into diced world-space meshes before any
+  renderer or exporter sees the scene (they refuse an unbaked one:
+  `require_baked`). Dicing is per edge in screen pixels (`dicing`), so
+  both sides of an edge agree (no cracks); long edges inside flat regions
+  get centroids plus Delaunay flips instead of halving, since Manifold's
+  slivers would never get better. Baked into USD on purpose: HdCycles
+  can't switch Cycles to true displacement.
 - `src/scene.rs` — the scene IR (JSON-serializable). Renderer-independent;
   backends/exporters consume this, never the AST.
 - `src/render/` — path tracer. `geometry.rs` does exact ray–solid
@@ -185,7 +196,7 @@ lighting and materials before calling a scene done.
 ## Roadmap
 
 1. ✅ Language, IR, exact primitives + ray-CSG, CPU path tracer, CLI.
-2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Cell patterns (`cell`, `worley`, `worley_edge`, `worley_id`; `examples/cells.ray`). Height fields from images or functions (`height_field`, `examples/terrain.ray`). Next for materials (chosen by studying IRTC entries): images (textures) and alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
+2. ✅ Metaballs (`blob`), ray-traced directly; root finding as for the torus. Isosurfaces and procedural colors from runtime functions (`isosurface`, `color f`), bump (`bump f`, `examples/bump.ray`), roughness, metallic, transmission and emission (`Material::*_fn`, read through `roughness_at` etc.), layered materials (`Material::layer`; renderers pick one layer per hit with probability `amount`, `Scene::shading_material` / WGSL `shading_material`; USD → Cycles `mix_closure`). Cell patterns (`cell`, `worley`, `worley_edge`, `worley_id`; `examples/cells.ray`). Height fields from images or functions (`height_field`, `examples/terrain.ray`). Displacement (`displace f`, `src/displace.rs`, baked to meshes). Image textures (`image(file, u, v)`, `image_alpha`; `src/texture.rs` samples exactly as Cycles' Image Texture, Linear + Repeat; `Op::Image` indexes `Func::textures`, serialized as paths; the GPU keeps texels in the program buffer after the code, table at `Uniforms::tex_table`; USD → `cycles_image_texture`, `data` colorspace; `examples/gallery.ray`). Next for materials (chosen by studying IRTC entries): alpha-cutout cards. Next for isosurfaces: speed (mean-value / derivative intervals).
 3. ✅ Triangle meshes with instancing (`mesh`; lowering shares geometry by
    content, `eval::Items` makes block copies share items; `examples/prairie.ray`).
    Next: `.obj` import, poly-mesh modeling with semantic selectors (`top face`, not vertex 417) + subdivision surfaces.

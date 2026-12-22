@@ -56,8 +56,14 @@ pub fn compile_in_sandbox(src: &str, dir: &std::path::Path, root: &std::path::Pa
 }
 
 fn compile_here(src: &str) -> Result<Scene, Error> {
-    let toks = lexer::lex(src)?;
-    let stmts = parser::parse(toks)?;
-    let (root, _cleanup) = eval::eval_program_scoped(&stmts, eval::prelude())?;
-    lower::lower(&root)
+    lower::clear_textures();
+    let scene = (|| {
+        let toks = lexer::lex(src)?;
+        let stmts = parser::parse(toks)?;
+        let (root, _cleanup) = eval::eval_program_scoped(&stmts, eval::prelude())?;
+        lower::lower(&root)
+    })();
+    // the scene holds the images it uses; don't keep them for the next compile
+    lower::clear_textures();
+    scene
 }

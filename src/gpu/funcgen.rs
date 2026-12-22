@@ -17,6 +17,7 @@
 //! bases, Cycles' Perlin noise, White Noise and Voronoi).
 
 use crate::func::{self, Func, Op};
+use crate::texture::TexRef;
 
 /// Registers in the interpreter.
 const REGS: usize = 128;
@@ -59,6 +60,7 @@ const OPS: &[(&str, &str)] = &[
     ("ln", "log(x)"),
     ("noise", "f_noise(vec3f(x, y, z))"),
     ("cellular", "f_cellular(kind, vec3f(x, y, z))"),
+    ("image", "f_image((w >> 16u) & 0xffu, kind, x, y)"),
 ];
 
 fn opcode(name: &str) -> u32 {
@@ -105,6 +107,7 @@ fn encode(op: &Op) -> (&'static str, Option<u32>, Option<u32>, u32) {
         Exp(_) => ("exp", None, None, 0),
         Ln(_) => ("ln", None, None, 0),
         Noise(..) => ("noise", None, None, 0),
+        Image(_, ch, ..) => ("image", None, None, ch as u32),
         Cellular(k, ..) => (
             "cellular",
             None,
@@ -123,9 +126,28 @@ fn encode(op: &Op) -> (&'static str, Option<u32>, Option<u32>, u32) {
 /// The program for `funcs`: function k returns its tape's first three
 /// outputs (missing ones are 0). Fails if a tape needs more live values
 /// at once than the interpreter has registers.
-pub fn program(funcs: &[&Func]) -> Result<Vec<u32>, String> {
+/// Also returns where the texture table starts: three words per texture
+/// (start, width, height), each texel two words of 16-bit RGBA
+/// (`r | g << 16`, `b | a << 16`), rows from the bottom up.
+pub fn program(funcs: &[&Func]) -> Result<(Vec<u32>, u32), String> {
     let mut prog = vec![0u32; funcs.len().max(1)];
+    // every function's textures, shared by identity
+    let mut textures: Vec<&TexRef> = Vec::new();
     for (k, f) in funcs.iter().enumerate() {
+        let global: Vec<u32> = f
+            .textures
+            .iter()
+            .map(|t| match textures.iter().position(|x| *x == t) {
+                Some(i) => i as u32,
+                None => {
+                    textures.push(t);
+                    textures.len() as u32 - 1
+                }
+            })
+            .collect();
+        if textures.len() > 256 {
+            return Err("the scene reads more than 256 images, more than the GPU interpreter holds".into());
+        }
         prog[k] = prog.len() as u32;
         let n = f.ops.len();
         // the last op that reads each value (outputs: the end)
@@ -181,7 +203,12 @@ pub fn program(funcs: &[&Func]) -> Result<Vec<u32>, String> {
             slot[i] = d;
             let (name, wx, wy, kind) = encode(op);
             let reg = |j: usize| regs.get(j).copied().unwrap_or(0);
-            prog.push(opcode(name) | d << 8 | reg(2) << 16 | kind << 24);
+            // an image's third field is the texture, not a register
+            let z = match op {
+                Op::Image(t, ..) => global[*t as usize],
+                _ => reg(2),
+            };
+            prog.push(opcode(name) | d << 8 | z << 16 | kind << 24);
             prog.push(wx.unwrap_or(reg(0)));
             prog.push(wy.unwrap_or(reg(1)));
             if last[i].is_none() {
@@ -201,7 +228,22 @@ pub fn program(funcs: &[&Func]) -> Result<Vec<u32>, String> {
         }
         prog.extend([opcode("ret") | out[2] << 16, out[0], out[1]]);
     }
-    Ok(prog)
+    let table = prog.len() as u32;
+    let mut start = table as u64 + 3 * textures.len() as u64;
+    for t in &textures {
+        prog.extend([start as u32, t.0.width, t.0.height]);
+        start += 2 * t.0.texels.len() as u64;
+    }
+    if start > u32::MAX as u64 / 4 {
+        return Err("the scene's images are too big for the GPU".into());
+    }
+    let q = |c: f32| (c.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    for t in &textures {
+        for c in &t.0.texels {
+            prog.extend([q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16]);
+        }
+    }
+    Ok((prog, table))
 }
 
 /// The interpreter and its helpers, appended to `trace.wgsl`.
@@ -371,6 +413,41 @@ fn f_cellular(kind: u32, p: vec3f) -> f32 {
     return edge;
 }
 
+// Cycles' Image Texture (Linear, Repeat), as `texture::Texture::sample`:
+// texture `t` of the table at `u.tex_table`, channel `ch`.
+fn texel(start: u32, w: u32, x: u32, y: u32, ch: u32) -> f32 {
+    let word = prog[start + 2u * (y * w + x) + (ch >> 1u)];
+    let bits = select(word & 0xffffu, word >> 16u, (ch & 1u) == 1u);
+    return f32(bits) * (1.0 / 65535.0);
+}
+
+fn wrap(i: f32, n: u32) -> u32 {
+    let nf = f32(n);
+    return min(u32(i - nf * floor(i / nf)), n - 1u);
+}
+
+fn f_image(t: u32, ch: u32, u_in: f32, v_in: f32) -> f32 {
+    if !(abs(u_in) <= 3.0e38 && abs(v_in) <= 3.0e38) {
+        return 0.0;
+    }
+    let e = u.tex_table + 3u * t;
+    let start = prog[e];
+    let w = prog[e + 1u];
+    let h = prog[e + 2u];
+    let x = u_in * f32(w) - 0.5;
+    let y = v_in * f32(h) - 0.5;
+    let fx = floor(x);
+    let fy = floor(y);
+    let tx = x - fx;
+    let ty = y - fy;
+    let ix = wrap(fx, w);
+    let iy = wrap(fy, h);
+    let nix = (ix + 1u) % w;
+    let niy = (iy + 1u) % h;
+    return (1.0 - ty) * (1.0 - tx) * texel(start, w, ix, iy, ch) + (1.0 - ty) * tx * texel(start, w, nix, iy, ch)
+        + ty * (1.0 - tx) * texel(start, w, ix, niy, ch) + ty * tx * texel(start, w, nix, niy, ch);
+}
+
 fn f_noise(p_in: vec3f) -> f32 {
     let correction = select(vec3f(0.0), vec3f(0.5), abs(p_in) >= vec3f(1e6));
     let p = p_in % vec3f(1e5) + correction;
@@ -434,7 +511,7 @@ mod tests {
         let m = scene.materials.iter().find(|m| m.roughness_fn.is_some()).unwrap();
         let crate::scene::ColorSource::Function { func: b } = &m.color else { panic!() };
         let a = m.roughness_fn.as_ref().unwrap();
-        let prog = program(&[a, b]).unwrap();
+        let (prog, _) = program(&[a, b]).unwrap();
         for p in [[0.3f32, -1.2, 0.7], [2.0, 0.5, -0.25], [0.0, 0.0, 0.0]] {
             let pd = p.map(|v| v as f64);
             let ga = run(&prog, 0, p);
@@ -457,7 +534,7 @@ mod tests {
         let scene = crate::lang::compile(src).unwrap();
         let f = scene.materials.iter().find_map(|m| m.roughness_fn.as_ref()).unwrap();
         assert!(f.ops.len() > 3 * REGS);
-        let prog = program(&[f]).unwrap();
+        let (prog, _) = program(&[f]).unwrap();
         let max = prog[1..].chunks(3).map(|w| (w[0] >> 8) & 0x7f).max().unwrap();
         assert!(max < 16, "{max} registers for {} ops", f.ops.len());
     }

@@ -41,6 +41,7 @@ use crate::scene::{ColorSource, Light, Node, Scene, Shape, Sky};
 /// Export `scene` to `out` (format by extension). `base` is where the scene
 /// file is, for HDRI paths. Returns notes on what could not be carried over.
 pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, String> {
+    crate::displace::require_baked(scene)?;
     let mut notes = Vec::new();
     let data = build(scene, base, out, &mut notes)?;
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -56,7 +57,13 @@ pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, Str
 /// Segments around a full circle when meshing (the GPU uses the same).
 pub(crate) const DETAIL: Detail = Detail { segments: 128, plane_extent: 5000.0 };
 
+thread_local! {
+    /// The file being written, so image paths can be made relative to it.
+    static OUT: std::cell::RefCell<std::path::PathBuf> = std::cell::RefCell::new(std::path::PathBuf::from("scene.usda"));
+}
+
 fn build(scene: &Scene, base: &Path, out: &Path, notes: &mut Vec<String>) -> Result<sdf::Data, String> {
+    OUT.with(|o| *o.borrow_mut() = out.to_path_buf());
     let mut l = Layer::new();
     l.root_meta("upAxis", Value::Token("Y".into()));
     l.root_meta("metersPerUnit", Value::Double(1.0));
@@ -498,6 +505,37 @@ fn cycles_func(l: &mut Layer, prefix: &str, f: &Func) -> Vec<In> {
                 l.attr(&p, "outputs:fac", "float", Value::None);
                 In::Link(format!("{p}.outputs:fac"))
             }
+            Image(t, ch, a, b) => {
+                let Some(tex) = f.textures.get(t as usize) else {
+                    regs.push(In::Value(0.0));
+                    continue;
+                };
+                let v = node(l, prefix, &mut n, "cycles_combine_xyz");
+                input(l, &v, "inputs:x", r(a));
+                input(l, &v, "inputs:y", r(b));
+                l.attr(&v, "inputs:z", "float", Value::Float(0.0));
+                l.attr(&v, "outputs:vector", "vector3f", Value::None);
+                // the stored numbers, interpolated as they are: `data` (Non-Color),
+                // alpha kept apart, Linear, Repeat (see `texture`)
+                let file = OUT.with(|o| asset_path(&tex.0.path, &o.borrow()));
+                let img = node(l, prefix, &mut n, "cycles_image_texture");
+                l.connect(&img, "inputs:vector", "vector3f", &format!("{v}.outputs:vector"));
+                l.attr(&img, "inputs:filename", "asset", Value::AssetPath(sdf::AssetPath::new(file)));
+                for (k, val) in [("colorspace", "data"), ("alpha_type", "channel_packed"), ("interpolation", "linear"), ("extension", "periodic"), ("projection", "flat")] {
+                    l.attr(&img, &format!("inputs:{k}"), "token", Value::Token(val.into()));
+                }
+                if ch == 3 {
+                    l.attr(&img, "outputs:alpha", "float", Value::None);
+                    In::Link(format!("{img}.outputs:alpha"))
+                } else {
+                    l.attr(&img, "outputs:color", "color3f", Value::None);
+                    let sep = node(l, prefix, &mut n, "cycles_separate_color");
+                    l.connect(&sep, "inputs:color", "color3f", &format!("{img}.outputs:color"));
+                    let out = ["r", "g", "b"][ch as usize];
+                    l.attr(&sep, &format!("outputs:{out}"), "float", Value::None);
+                    In::Link(format!("{sep}.outputs:{out}"))
+                }
+            }
             Cellular(kind, a, b, c) => {
                 use crate::func::Cellular as C;
                 let mut args = [r(a), r(b), r(c)];
@@ -589,7 +627,7 @@ fn linear_color(f: &Func) -> Func {
             push(&mut ops, Select(low, lin, pw))
         })
         .collect();
-    Func { ops, outputs }
+    Func { ops, outputs, textures: f.textures.clone() }
 }
 
 fn node(l: &mut Layer, prefix: &str, n: &mut usize, id: &str) -> String {
@@ -870,6 +908,25 @@ mod tests {
 
     fn export_text(src: &str) -> String {
         std::fs::read_to_string(export_to(src, "usda")).unwrap()
+    }
+
+    #[test]
+    fn images_are_cycles_image_textures() {
+        let dir = std::env::temp_dir().join(format!("rays-usd-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 100, 50])).save(dir.join("wood.png")).unwrap();
+        let src = r#"camera { position <0,1,-3>  look_at <0,0,0> }
+            fn c(p) = image("wood.png", p.x, p.z)
+            fn h(p) = 0.001 * image_alpha("wood.png", p.x, p.z)
+            plane { material { color c  bump h } }"#;
+        let scene = crate::lang::compile_in(src, &dir).unwrap();
+        let out = dir.join("scene.usda");
+        export(&scene, &dir, &out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        for want in ["cycles_image_texture", "asset inputs:filename = @./wood.png@", "inputs:colorspace = \"data\"", "\"channel_packed\"", "\"periodic\"", "outputs:alpha", "cycles_separate_color"] {
+            assert!(text.contains(want), "no {want} in the layer");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

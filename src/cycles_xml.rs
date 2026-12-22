@@ -38,6 +38,7 @@ const ZUP: DMat3 = DMat3::from_cols(DVec3::new(0.0, -1.0, 0.0), DVec3::new(0.0, 
 /// Export `scene` to `out`. `base` is where the scene file is, for HDRI
 /// paths. Returns notes on what could not be carried over.
 pub fn export(scene: &Scene, base: &Path, out: &Path) -> Result<Vec<String>, String> {
+    crate::displace::require_baked(scene)?;
     let mut notes = Vec::new();
     let parts = mesh_scene(scene, &crate::usd::DETAIL);
     let triangles: usize = parts.iter().map(|p| p.indices.len() / 3 * p.instances.len().max(1)).sum();

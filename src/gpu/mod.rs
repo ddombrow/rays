@@ -44,7 +44,9 @@ struct Uniforms {
     num_lights: u32,
     clamp_max: f32,
     seed: u32,
-    _pad: [u32; 2],
+    /// Where the program buffer's texture table starts.
+    tex_table: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -271,6 +273,7 @@ impl<'a> GpuRenderer<'a> {
         scene: &'a Scene,
         base_dir: &Path,
     ) -> Result<GpuRenderer<'a>, String> {
+        crate::displace::require_baked(scene)?;
         if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             return Err(format!("{adapter_name}: the device was opened without ray queries"));
         }
@@ -404,7 +407,8 @@ impl<'a> GpuRenderer<'a> {
             num_lights: scene.lights.len() as u32,
             clamp_max: s.clamp as f32,
             seed: s.seed,
-            _pad: [0; 2],
+            tex_table: 0,
+            _pad: 0,
         };
         let mut hdri = vec![0f32; 3];
         match Env::new(&scene.sky, base_dir)? {
@@ -425,6 +429,8 @@ impl<'a> GpuRenderer<'a> {
             }
         }
 
+        let (prog, tex_table) = funcgen::program(&funcs)?;
+        uniforms.tex_table = tex_table;
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniforms"),
             contents: bytemuck::bytes_of(&uniforms),
@@ -442,9 +448,8 @@ impl<'a> GpuRenderer<'a> {
             mapped_at_creation: false,
         });
 
-        let prog = funcgen::program(&funcs)?;
         let prog_buf = storage("functions", bytemuck::cast_slice(&prog), wgpu::BufferUsages::empty());
-        let source = format!("{SHADER}\n{}", funcgen::interpreter());
+        let source = format!("{SHADER}\nconst MAX_LAYER_DEPTH: u32 = {}u;\n{}", crate::scene::MAX_LAYER_DEPTH, funcgen::interpreter());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -757,6 +762,38 @@ mod tests {
         let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
         let err = block_error(&g, &c);
         eprintln!("cell pattern blocks differ by {:.2}%", 100.0 * err);
+        assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
+    }
+
+    /// An image as a color and as bump, read on the GPU from the program
+    /// buffer as the CPU reads it.
+    #[test]
+    fn images_match_the_cpu() {
+        let dir = std::env::temp_dir().join(format!("rays-gpu-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([(x * 16) as u8, (y * 32) as u8, if x < 4 && y < 3 { 255 } else { 40 }, (x * y * 2) as u8]));
+        img.save(dir.join("t.png")).unwrap();
+        let src = r#"
+            settings { width 96 height 64 samples 256  denoise false }
+            camera { position <0, 3, -2>  look_at <0, 0, 0.3>  fov 50 }
+            sky { zenith #4d6f9e  horizon #dfe7ef  ground #3a3530 }
+            sun { elevation 35  azimuth -60  strength 3 }
+            fn pic(p) = image("t.png", p.x / 4 + 0.5, p.z / 2 + 0.5)
+            fn h(p) = 0.02 * image_alpha("t.png", p.x / 2, p.z / 2)
+            box { min <-2, -0.1, -1>  max <2, 0, 1>  material { color pic  roughness 0.6  bump h } }
+        "#;
+        let scene = crate::lang::compile_in(src, &dir).unwrap();
+        let mut gpu = match GpuRenderer::new(&scene, Path::new(".")) {
+            Ok(r) => r,
+            Err(e) => return skip(e),
+        };
+        let g = gpu.render(|_, _| {}).unwrap();
+        let mut cpu_scene = scene.clone();
+        cpu_scene.settings.noise_threshold = 0.0;
+        let c = crate::render::Renderer::new(&cpu_scene, Path::new(".")).unwrap().render(|_, _| {});
+        std::fs::remove_dir_all(&dir).ok();
+        let err = block_error(&g, &c);
+        eprintln!("image blocks differ by {:.2}%", 100.0 * err);
         assert!(err < 0.05, "GPU and CPU differ by {:.1}% over 8×8 blocks", 100.0 * err);
     }
 

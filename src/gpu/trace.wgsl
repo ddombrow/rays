@@ -14,8 +14,6 @@ const NO_LIGHT: u32 = 0xffffffffu;
 const MASK_SOLID: u32 = 1u;
 const MASK_ALL: u32 = 0xffu;
 const DELTA_ALPHA: f32 = 1e-3;
-/// Matches `scene::MAX_LAYER_DEPTH`.
-const MAX_LAYER_DEPTH: u32 = 16u;
 
 struct Uniforms {
     cam_pos: vec4f, // w: aperture (lens radius)
@@ -35,7 +33,7 @@ struct Uniforms {
     num_lights: u32,
     clamp_max: f32,
     seed: u32,
-    _p0: u32,
+    tex_table: u32, // where `prog` keeps its textures' table (see funcgen)
     _p1: u32,
 }
 
@@ -301,8 +299,9 @@ fn shading_material(i: u32, p: vec3f) -> Material {
         m = materials[select(m.bump, m.rough, rnd() < amount)];
     }
     if m.kind == 3u {
-        // Past MAX_LAYER_DEPTH, don't let aliased layer indices be read as function indices.
+        // Past MAX_LAYER_DEPTH, match `Material::default()` without aliasing layer indices.
         var safe: Material;
+        safe.a = vec4f(0.8, 0.8, 0.8, 0.0);
         safe.params = vec4f(0.0, 0.5, 0.0, 1.5);
         return safe;
     }

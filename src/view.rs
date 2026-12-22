@@ -166,7 +166,8 @@ fn build(context: &Context, scene: &Scene) -> Built {
 
 fn load(path: &Path) -> Result<Scene, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-    crate::lang::compile_in(&src, path.parent().unwrap_or(Path::new("."))).map_err(|e| e.render(&path.display().to_string(), &src))
+    let scene = crate::lang::compile_in(&src, path.parent().unwrap_or(Path::new("."))).map_err(|e| e.render(&path.display().to_string(), &src))?;
+    crate::displace::bake(scene)
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {

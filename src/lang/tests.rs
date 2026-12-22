@@ -1003,4 +1003,69 @@ fn lowering_and_eval_edge_cases() {
 
     // NaN constant folded in material property function rejected
     fails("fn bad(p) = 0 / 0\nsphere { material { roughness bad } }", 2, 21, &["non-finite"]);
+
+    // Layered materials nested deeper than MAX_LAYER_DEPTH are rejected at compile time
+    let mut deep = String::from("let m = material { color #fff }\n");
+    for _ in 0..=crate::scene::MAX_LAYER_DEPTH {
+        deep.push_str("set m = material { base m  top gold  amount 0.5 }\n");
+    }
+    deep.push_str("sphere { material m }\n");
+    let err = super::compile(&deep).unwrap_err();
+    assert!(err.msg.contains("at most"), "{}", err.msg);
+}
+
+/// A folder holding `t.png`: 2×2 RGBA, bottom row red then green, top row
+/// blue then white at half alpha (rows as stored: top first).
+fn image_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rays-img-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut img = image::RgbaImage::new(2, 2);
+    img.put_pixel(0, 1, image::Rgba([255, 0, 0, 255]));
+    img.put_pixel(1, 1, image::Rgba([0, 255, 0, 255]));
+    img.put_pixel(0, 0, image::Rgba([0, 0, 255, 255]));
+    img.put_pixel(1, 0, image::Rgba([255, 255, 255, 128]));
+    img.save(dir.join("t.png")).unwrap();
+    dir
+}
+
+#[test]
+fn image_textures() {
+    let dir = image_dir("lang");
+    // at compile time: texel centres, v up from the bottom row
+    let s = super::compile_in(
+        r#"let red = image("t.png", 0.25, 0.25)
+        let white = image("t.png", 0.75, 0.75)
+        let a = image_alpha("t.png", 0.75, 0.75)
+        sphere { radius red.x + white.y + a }"#,
+        &dir,
+    )
+    .unwrap();
+    let Node::Primitive { transform, .. } = &s.objects[0] else { panic!() };
+    let r = transform.transform_vector3(DVec3::X).length();
+    assert!((r - (2.0 + 128.0 / 255.0)).abs() < 1e-6, "{r}");
+
+    // in runtime functions: one texture, shared by the color and the bump
+    let s = super::compile_in(
+        r#"fn pic(p) = image("t.png", p.x, p.z)
+        fn h(p) = 0.001 * image_alpha("t.png", p.x, p.z)
+        sphere { material { color pic  bump h } }"#,
+        &dir,
+    )
+    .unwrap();
+    let m = s.materials.iter().find(|m| m.bump.is_some()).unwrap();
+    let ColorSource::Function { func } = &m.color else { panic!() };
+    assert_eq!(func.textures.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&func.textures[0].0, &m.bump.as_ref().unwrap().textures[0].0), "read once per compile");
+    let c = m.color.at(DVec3::new(0.75, 0.0, 0.25));
+    assert!((c - DVec3::new(0.0, 1.0, 0.0)).length() < 1e-6, "{c}");
+    // the IR carries the path and reads the image again
+    let back: Scene = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    let m2 = back.materials.iter().find(|m| m.bump.is_some()).unwrap();
+    assert_eq!(m2.color.at(DVec3::new(0.75, 0.0, 0.25)), c);
+
+    let err = super::compile_in("fn f(p) = image(\"nope.png\", p.x, p.z)\nsphere { material { color f } }", &dir).unwrap_err();
+    assert!(err.msg.contains("can't find the image"), "{}", err.msg);
+    fails("fn f(p) = image(3, p.x, p.z)\nsphere { material { color f } }", 1, 11, &["file name first"]);
+    fails("fn f(p) = image(\"t.png\", p.x)\nsphere { material { color f } }", 1, 11, &["3"]);
+    std::fs::remove_dir_all(&dir).ok();
 }

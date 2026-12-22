@@ -19,6 +19,8 @@ use crate::func::{self, Op};
 #[derive(Default)]
 struct Tape {
     ops: Vec<Op>,
+    /// The images `Op::Image` reads.
+    textures: Vec<crate::texture::TexRef>,
     /// Hash-consing: identical instructions are shared.
     memo: HashMap<String, u32>,
 }
@@ -44,7 +46,7 @@ fn push(op: Op) -> u32 {
                 .collect();
             if let Some(vals) = consts {
                 let local = op.map_args(|a| args.iter().position(|&x| x == a).unwrap() as u32);
-                op = Op::Const(func::apply(&local, &vals, [0.0; 3]));
+                op = Op::Const(func::apply(&local, &vals, [0.0; 3], &t.textures));
             }
         }
         let key = format!("{op:?}");
@@ -370,6 +372,18 @@ pub fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
             let p = point_arg(&a[0], span, name)?;
             vec![push(Op::Noise(p[0], p[1], p[2]))]
         }
+        "image" | "image_alpha" => {
+            arity(3)?;
+            let Value::Str(file) = &a[0] else {
+                return Err(Error::new(span, format!("`{name}` takes a file name first: {name}(\"wood.png\", u, v)")));
+            };
+            let t = texture_index(super::lower::load_texture(file, span)?, span)?;
+            let (u, v) = (scalar(&a[1], span, "u")?, scalar(&a[2], span, "v")?);
+            if name == "image" {
+                return Ok(value(&[0u8, 1, 2].map(|ch| push(Op::Image(t, ch, u, v)))));
+            }
+            vec![push(Op::Image(t, 3, u, v))]
+        }
         "cell" | "worley" | "worley_edge" | "worley_id" => {
             arity(1)?;
             let p = point_arg(&a[0], span, name)?;
@@ -391,7 +405,7 @@ pub fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
         }
         _ => {
             return Err(Error::new(span, format!("`{name}` can't take a value that depends on the point"))
-                .hint("runtime functions can use arithmetic, comparisons, the math functions, mix, clamp, smoothstep, step, select, noise, fbm and the cell patterns"))
+                .hint("runtime functions can use arithmetic, comparisons, the math functions, mix, clamp, smoothstep, step, select, noise, fbm, the cell patterns and image"))
         }
     };
     Ok(value(&out))
@@ -462,8 +476,30 @@ pub fn compile(f: &Rc<Func>, span: Span, returns: Returns, what: &str) -> Result
             return Err(Error::new(span, format!("{what} must return a color, but `{}` returns a {}", f.name, result.type_name())))
         }
     };
-    let ops = TAPE.with(|t| t.borrow().as_ref().unwrap().ops.clone());
-    Ok(compact(&ops, &outputs))
+    let (ops, textures) = TAPE.with(|t| {
+        let t = t.borrow();
+        let t = t.as_ref().unwrap();
+        (t.ops.clone(), t.textures.clone())
+    });
+    let mut f = compact(&ops, &outputs);
+    f.textures = textures;
+    Ok(f)
+}
+
+/// The tape's index for texture `t`, adding it if it's new.
+fn texture_index(t: crate::texture::TexRef, span: Span) -> Result<u16, Error> {
+    TAPE.with(|tape| {
+        let mut tape = tape.borrow_mut();
+        let tape = tape.as_mut().expect("tracing");
+        if let Some(i) = tape.textures.iter().position(|x| *x == t) {
+            return Ok(i as u16);
+        }
+        if tape.textures.len() >= 255 {
+            return Err(Error::new(span, "a function can read at most 255 different images"));
+        }
+        tape.textures.push(t);
+        Ok(tape.textures.len() as u16 - 1)
+    })
 }
 
 /// Drop instructions the outputs don't use, and renumber.
@@ -487,5 +523,5 @@ fn compact(ops: &[Op], outputs: &[u32]) -> func::Func {
             out.push(op.map_args(|a| new_index[a as usize]));
         }
     }
-    func::Func { ops: out, outputs: outputs.iter().map(|&o| new_index[o as usize]).collect() }
+    func::Func { ops: out, outputs: outputs.iter().map(|&o| new_index[o as usize]).collect(), textures: Vec::new() }
 }

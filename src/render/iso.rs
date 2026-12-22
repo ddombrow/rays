@@ -214,7 +214,7 @@ mod tests {
 
     /// |p| − 1: a unit sphere.
     fn sphere_func() -> Func {
-        Func { ops: vec![X, Y, Z, Mul(0, 0), Mul(1, 1), Mul(2, 2), Add(3, 4), Add(6, 5), Sqrt(7), Const(1.0), Sub(8, 9)], outputs: vec![10] }
+        Func { ops: vec![X, Y, Z, Mul(0, 0), Mul(1, 1), Mul(2, 2), Add(3, 4), Add(6, 5), Sqrt(7), Const(1.0), Sub(8, 9)], outputs: vec![10], textures: vec![] }
     }
 
     fn cast(iso: &Iso, o: DVec3, d: DVec3) -> Segs {

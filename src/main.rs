@@ -129,6 +129,7 @@ fn run(a: Args) -> Result<(), String> {
             let out = a.output.clone().unwrap_or_else(|| a.input.with_extension("usda"));
             let base = a.input.parent().unwrap_or(Path::new("."));
             let t = Instant::now();
+            let scene = rays::displace::bake(scene)?;
             let notes = if out.extension().is_some_and(|e| e == "xml") {
                 rays::cycles_xml::export(&scene, base, &out)?
             } else {
@@ -175,6 +176,11 @@ fn run(a: Args) -> Result<(), String> {
             let out = a.output.unwrap_or_else(|| a.input.with_extension("png"));
             let base = a.input.parent().unwrap_or(Path::new("."));
             let t = Instant::now();
+            // displacement is diced for the size actually rendered
+            let scene = rays::displace::bake(scene)?;
+            if !a.quiet && t.elapsed().as_secs_f64() > 0.5 {
+                eprintln!("displaced in {:.1}s", t.elapsed().as_secs_f64());
+            }
             let quiet = a.quiet;
             let progress = |done: usize, total: usize| {
                 if !quiet && (done % 16 == 0 || done == total) {

@@ -138,6 +138,8 @@ is a property whose value starts with parentheses.
 | `worley(p)` | Worley (cellular) noise: the distance from `p` to the nearest of points scattered one per unit cube, 0 at the points, up to about 1.5. Cycles' Voronoi Texture (F1, scale 1) |
 | `worley_edge(p)` | distance from `p` to the nearest border between those points' cells: 0 on the borders. Stones, cobbles, cracks, scales: `smoothstep(0, 0.1, worley_edge(p))` is 0 in the joints and 1 inside |
 | `worley_id(p)` | a random number in [0, 1] per Worley cell: a shade per stone (the red of the Voronoi Texture's color) |
+| `image("file.png", u, v)` | an image's color at (u, v), as an sRGB color like `#rrggbb` (see [Images](#images)) |
+| `image_alpha("file.png", u, v)` | its alpha (opacity) there, 0..1; 1 for images without alpha |
 | `select(cond, a, b)` | `a` if `cond` is true, else `b` (an `if` for expressions) |
 | `step(edge, x)` | 0 if `x < edge`, else 1 |
 | `trace(shape, from, dir)` | where a ray first hits a shape (see below) |
@@ -183,6 +185,7 @@ before using `.point`: a ray that misses has no point.
 | `exposure` | 0 | in stops; +1 is twice as bright |
 | `clamp` | 10 | caps indirect light per sample to reduce fireflies; 0 = off |
 | `seed` | 0 | noise pattern |
+| `dicing` | 2 | size of displaced triangles on screen, in pixels (see [Displacement](#displacement)) |
 
 ### `camera`
 
@@ -631,6 +634,7 @@ material gold { roughness 0.4 }            // a preset, modified
 | `emission_strength` | 1 | glow brightness (try 2–20) |
 | `bump` | none | a height function of the point, in meters: fine relief without geometry (below) |
 | `bump_strength` | 1 | multiplies the bump's height (0 turns it off) |
+| `displace` | none | a height function of the point, in meters: moves the surface itself (below) |
 | `base`, `top`, `amount` | | a layered material: `top` over `base` by `amount` (below) |
 
 Presets: `white matte plastic rubber chrome mirror steel silver gold
@@ -683,6 +687,40 @@ bigger relief, model it (`isosurface`, `mesh`). The USD export gives Cycles
 bump functions (and color functions) as graphs of its own math and noise
 nodes, so Cycles computes the same relief. `rays view`, USD's preview
 surface and the Cycles XML export ignore bump.
+
+### Displacement
+
+`displace` moves the surface itself: a height function of the point, in
+meters along the surface's normal, like `bump`, but real geometry, so
+relief casts shadows, hides what is behind it and breaks the outline.
+Deep mortar joints, cobbles, rough stone, bark.
+
+```
+fn joints(p) = 0.01 * (smoothstep(0, 0.012, bjoint(p)) - 1)    // mortar 1 cm deep
+fn grain(p) = 0.0008 * fbm(p * 70, 4)
+box { min <-3, 0, 6>  max <3, 3, 6.3>  material { color brick_c  bump grain  displace joints } }
+```
+
+- Before rendering, every object whose material displaces is cut into
+  triangles that look about `dicing` pixels across (`settings { dicing 1 }`
+  is as fine as a pixel; the default 2 is plenty with denoising), finer
+  near the camera and coarser far away, four times coarser out of view
+  and on faces turned away. Then each corner moves by the function.
+- Let relief cut **into** a surface (heights ≤ 0, as above): things set
+  against it (a sign on a wall, a leaf on the ground) then stay in front.
+- Displacement and bump go together: displace the relief the camera can
+  see (joints, stones), bump the grain finer than a pixel.
+- Corners move along the average of the faces' normals, so a box's edges
+  round off by about the height.
+- It costs memory: a wall filling the picture becomes a few hundred
+  thousand triangles at 1280 × 720. Keep displaced shapes to what the
+  camera sees (a floor needn't reach behind it); if a scene needs more
+  than 24 million triangles, raise `dicing`.
+- `displace` goes on a whole material: with layers, on the layered
+  material (`material { base ...  top ...  amount ...  displace f }`).
+- Exports write the displaced triangles themselves, so every renderer
+  shows the same shape (Cycles' Hydra delegate would only bump it).
+  `rays view` shows it too.
 
 ### Properties from functions
 
@@ -737,6 +775,34 @@ fn tile(p) = mix(#1d4f7a, #3f7fae, cell(<p.x, p.y, 0> * 10))
 
 They are Cycles' own White Noise and Voronoi textures, so exports render
 the same cells. See `examples/cells.ray`.
+
+### Images
+
+`image("file.png", u, v)` reads a picture: PNG, JPEG and the other common
+formats, 8 or 16 bits, grey or color, with or without alpha; paths are
+relative to the scene file. You choose how it lies on the surface by
+computing `u` and `v` from the point: `u` runs left to right across the
+image, `v` from its bottom edge up, each 0..1 across it. Outside 0..1 the
+image repeats. Between pixels the colors blend smoothly (bilinear).
+
+```
+// a 1.6 × 0.9 m picture on a wall facing -z, its lower-left corner at <-0.8, 1.1>
+fn shown(p) = image("maps/lake.png", (p.x + 0.8) / 1.6, (p.y - 1.1) / 0.9)
+box { min <-0.8, 1.1, 2.97>  max <0.8, 2, 3>  material { color shown } }
+
+// a tiled floor texture, a repeat every 50 cm
+fn floor_c(p) = image("maps/tiles.png", p.x / 0.5, p.z / 0.5)
+// the same image's brightness as bump
+fn floor_h(p) = 0.002 * image("maps/tiles.png", p.x / 0.5, p.z / 0.5).x
+```
+
+The result is the image's numbers as stored, a color like `#rrggbb`, so
+`mix`, arithmetic and the other properties take it like any color:
+`roughness`, `bump` or `metallic` can read a channel (`.x` red, `.y`
+green, `.z` blue) or `image_alpha`. Each file is read once however often
+it is used. Exports use Cycles' Image Texture (Linear, Repeat, Non-Color
+data, alpha kept apart), so Cycles reads the same pixels. See
+`examples/gallery.ray`.
 
 ### Layered materials
 

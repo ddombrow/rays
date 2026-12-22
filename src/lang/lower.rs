@@ -886,21 +886,51 @@ const MAX_FIELD_SIDE: usize = 2049;
 /// A greyscale image's brightness, 0 to 1 (16-bit PNGs keep their
 /// precision). Values are read as they are stored: no sRGB decoding,
 /// as height maps hold heights, not colors.
-fn image_heights(it: &Item) -> Result<Heights, Error> {
-    let name = as_str(it)?;
-    let path = SCENE_DIR.with(|d| d.borrow().join(&name));
+/// Where the image `name` (relative to the scene file) is, checked to stay
+/// inside the sandbox root when there is one.
+pub fn image_path(name: &str, span: Span) -> Result<std::path::PathBuf, Error> {
+    let path = SCENE_DIR.with(|d| d.borrow().join(name));
     let sandbox_root = SCENE_ROOT.with(|r| r.borrow().clone());
     if let Some(root) = sandbox_root {
-        let p = std::path::Path::new(&name);
+        let p = std::path::Path::new(name);
         if p.is_absolute() || !p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
-            return Err(Error::new(it.span, format!("image path `{name}` must stay inside the workspace")));
+            return Err(Error::new(span, format!("image path `{name}` must stay inside the workspace")));
         }
-        let canon = std::fs::canonicalize(&path).map_err(|_| Error::new(it.span, format!("can't find the image `{name}`")))?;
+        let canon = std::fs::canonicalize(&path).map_err(|_| Error::new(span, format!("can't find the image `{name}`")))?;
         let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
         if !canon.starts_with(&canon_root) || !canon.is_file() {
-            return Err(Error::new(it.span, format!("image path `{name}` is outside the workspace")));
+            return Err(Error::new(span, format!("image path `{name}` is outside the workspace")));
         }
     }
+    Ok(path)
+}
+
+thread_local! {
+    /// Textures read during this compile, by path: each file is read once.
+    static TEXTURES: std::cell::RefCell<HashMap<std::path::PathBuf, crate::texture::TexRef>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Forget the textures read so far (a new compile reads files afresh).
+pub fn clear_textures() {
+    TEXTURES.with(|t| t.borrow_mut().clear());
+}
+
+/// The image `name` for `image(...)`, read once per compile.
+pub fn load_texture(name: &str, span: Span) -> Result<crate::texture::TexRef, Error> {
+    let path = image_path(name, span)?;
+    if let Some(t) = TEXTURES.with(|t| t.borrow().get(&path).cloned()) {
+        return Ok(t);
+    }
+    let tex = crate::texture::Texture::load(&path)
+        .map_err(|e| Error::new(span, e).hint("image paths are relative to the scene file; PNG (8 or 16 bits, grey, color, with or without alpha)"))?;
+    let t = crate::texture::TexRef(std::sync::Arc::new(tex));
+    TEXTURES.with(|m| m.borrow_mut().insert(path, t.clone()));
+    Ok(t)
+}
+
+fn image_heights(it: &Item) -> Result<Heights, Error> {
+    let name = as_str(it)?;
+    let path = image_path(&name, it.span)?;
     let img = image::open(&path).map_err(|e| {
         let msg = match &e {
             image::ImageError::IoError(io) if io.kind() == std::io::ErrorKind::NotFound => format!("can't find the image `{}`", path.display()),
@@ -1150,11 +1180,15 @@ impl MaterialKey {
                     crate::func::Op::Const(c) => num(k, *c),
                     crate::func::Op::Powi(_, n) => k.push(KeyPart::Bits(*n as u64)),
                     crate::func::Op::Cellular(kind, ..) => k.push(KeyPart::Bits(*kind as u64)),
+                    crate::func::Op::Image(t, ch, ..) => k.push(KeyPart::Bits((*t as u64) << 8 | *ch as u64)),
                     _ => {}
                 }
                 k.extend(op.args().iter().map(|&a| KeyPart::Bits(a as u64)));
             }
             k.extend(func.outputs.iter().map(|&o| KeyPart::Bits(o as u64)));
+            for t in &func.textures {
+                k.push(KeyPart::Bits(std::sync::Arc::as_ptr(&t.0) as usize as u64));
+            }
         };
         let vec = |k: &mut Vec<KeyPart>, v: DVec3| {
             for x in v.to_array() {
@@ -1183,6 +1217,10 @@ impl MaterialKey {
         vec(&mut k, m.emission);
         if let Some(f) = &m.bump {
             k.push(KeyPart::Bits(3));
+            tape(&mut k, f);
+        }
+        if let Some(f) = &m.displace {
+            k.push(KeyPart::Bits(9));
             tape(&mut k, f);
         }
         for (tag, f) in [(4, &m.roughness_fn), (5, &m.metallic_fn), (6, &m.transmission_fn), (7, &m.emission_fn)] {
@@ -1562,7 +1600,7 @@ impl Lowerer {
 
     /// `material { base a  top b  amount f }`: `b` over `a`, by `f`.
     fn layered_material(&mut self, b: &Block) -> Result<usize, Error> {
-        if let Some(it) = b.items.iter().find(|it| !["base", "top", "amount"].contains(&it.key.as_str())) {
+        if let Some(it) = b.items.iter().find(|it| !["base", "top", "amount", "displace"].contains(&it.key.as_str())) {
             return Err(Error::new(it.span, format!("a layered material (with `base` and `top`) can't also set `{}`", it.key))
                 .hint("set it inside the `base` or `top` material instead"));
         }
@@ -1577,9 +1615,14 @@ impl Lowerer {
                                 .hint("give it a preset (`rubber`), a material variable, or `material { ... }`"))
                         }
                     };
+                    if self.scene.materials[i].displace.is_some() {
+                        return Err(Error::new(it.span, "a layer can't displace the surface: only the layered material as a whole can")
+                            .hint("move `displace` from this layer to the layered material: `material { base ...  top ...  amount ...  displace f }`"));
+                    }
                     if it.key == "base" { layer.base = i } else { layer.top = i }
                 }
                 "amount" => unit_or_fn(it, "an amount function", &mut layer.amount, &mut layer.amount_fn)?,
+                "displace" => {}
                 _ => unreachable!(),
             }
         }
@@ -1593,7 +1636,18 @@ impl Lowerer {
         if layer.amount_fn.is_none() && (layer.amount == 0.0 || layer.amount == 1.0) {
             return Ok(if layer.amount == 0.0 { layer.base } else { layer.top });
         }
+        let depth = 1 + self.layer_depth(layer.base).max(self.layer_depth(layer.top));
+        if depth > MAX_LAYER_DEPTH {
+            return Err(Error::new(b.span, format!("layered materials can be nested at most {MAX_LAYER_DEPTH} levels deep")));
+        }
         Ok(self.intern(Material { layer: Some(layer), ..Material::default() }))
+    }
+
+    fn layer_depth(&self, i: usize) -> usize {
+        match &self.scene.materials[i].layer {
+            Some(l) => 1 + self.layer_depth(l.base).max(self.layer_depth(l.top)),
+            None => 0,
+        }
     }
 
     fn camera(&mut self, b: &Block) -> Result<(), Error> {
@@ -1637,7 +1691,7 @@ impl Lowerer {
     }
 
     fn settings(&mut self, b: &Block) -> Result<(), Error> {
-        check_keys(b, &["width", "height", "samples", "bounces", "exposure", "clamp", "seed", "noise_threshold", "denoise"], false)?;
+        check_keys(b, &["width", "height", "samples", "bounces", "exposure", "clamp", "seed", "noise_threshold", "denoise", "dicing"], false)?;
         let s = &mut self.scene.settings;
         for it in &b.items {
             if it.key == "denoise" {
@@ -1663,6 +1717,13 @@ impl Lowerer {
                 "clamp" => s.clamp = n.max(0.0),
                 "seed" => s.seed = n as u32,
                 "noise_threshold" => s.noise_threshold = n.max(0.0),
+                "dicing" => {
+                    if !(0.25..=64.0).contains(&n) {
+                        return Err(Error::new(it.span, format!("`dicing` is the size of displaced triangles in pixels, between 0.25 and 64, got {n}"))
+                            .hint("1 is as fine as a pixel; 2 (the default) is plenty with denoising"));
+                    }
+                    s.dicing = n;
+                }
                 _ => unreachable!(),
             }
         }
@@ -1860,12 +1921,31 @@ impl Lowerer {
         const LAYER: [&str; 3] = ["base", "top", "amount"];
         check_keys(
             b,
-            &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength", "bump", "bump_strength", "base", "top", "amount"],
+            &["color", "metallic", "roughness", "transmission", "ior", "emission", "emission_strength", "bump", "bump_strength", "displace", "base", "top", "amount"],
             false,
         )?;
-        if b.items.iter().any(|it| LAYER.contains(&it.key.as_str())) {
-            return self.layered_material(b);
+        let displace = match b.items.iter().rev().find(|it| it.key == "displace") {
+            Some(it) => Some(match &it.value {
+                Value::Func(f) => trace::compile(f, it.span, Returns::Number, "a displacement function")?,
+                v => {
+                    return Err(Error::new(it.span, format!("`displace` needs a function of the point, got a {}", v.type_name()))
+                        .hint("give it the name of a height function in meters, e.g. `fn relief(p) = 0.01 * worley_edge(p * 8)` then `displace relief`"))
+                }
+            }),
+            None => None,
+        };
+        let i = if b.items.iter().any(|it| LAYER.contains(&it.key.as_str())) { self.layered_material(b)? } else { self.plain_material(b)? };
+        match displace {
+            Some(f) => {
+                let mut m = self.scene.materials[i].clone();
+                m.displace = Some(f);
+                Ok(self.intern(m))
+            }
+            None => Ok(i),
         }
+    }
+
+    fn plain_material(&mut self, b: &Block) -> Result<usize, Error> {
         let mut m = Material::default();
         let mut emission = DVec3::ZERO;
         let mut strength = 1.0;
@@ -1934,6 +2014,7 @@ impl Lowerer {
                     }
                 }
                 "bump_strength" => bump_strength = Some((it.span, as_num(it)?)),
+                "displace" => {} // read by `material`
                 _ => unreachable!(),
             }
         }

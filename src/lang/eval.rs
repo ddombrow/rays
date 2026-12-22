@@ -127,7 +127,7 @@ pub const BLOCK_KINDS: &[&str] = &[
 pub const BUILTIN_FUNCS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "abs", "floor", "ceil", "round",
     "min", "max", "pow", "exp", "ln", "clamp", "mix", "smoothstep", "radians", "degrees", "length",
-    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "cell", "worley", "worley_edge", "worley_id", "select", "step", "trace",
+    "normalize", "dot", "cross", "vec", "rgb", "hsv", "rand", "len", "checker", "noise", "fbm", "cell", "worley", "worley_edge", "worley_id", "image", "image_alpha", "select", "step", "trace",
     "spline", "at", "tangent",
 ];
 
@@ -876,6 +876,22 @@ fn builtin(name: &str, a: &[Value], span: Span) -> Result<Value, Error> {
             match &a[0] {
                 Value::Vec(p) => Value::Num(crate::func::noise(*p).0),
                 _ => return Err(Error::new(span, "`noise` takes a point <x, y, z>").hint("e.g. `noise(p * 4)`")),
+            }
+        }
+        "image" | "image_alpha" => {
+            arity(3)?;
+            let Value::Str(file) = &a[0] else {
+                return Err(Error::new(span, format!("`{name}` takes a file name first")).hint(format!("e.g. `{name}(\"wood.png\", p.x, p.z)`")));
+            };
+            let t = super::lower::load_texture(file, span)?;
+            let (u, v) = match (&a[1], &a[2]) {
+                (Value::Num(u), Value::Num(v)) => (*u, *v),
+                _ => return Err(Error::new(span, format!("`{name}` takes a file name and two numbers u, v")).hint(format!("e.g. `{name}(\"wood.png\", p.x, p.z)`"))),
+            };
+            if name == "image_alpha" {
+                Value::Num(t.0.sample(3, u, v).0)
+            } else {
+                Value::Vec(DVec3::new(t.0.sample(0, u, v).0, t.0.sample(1, u, v).0, t.0.sample(2, u, v).0))
             }
         }
         "cell" | "worley" | "worley_edge" | "worley_id" => {

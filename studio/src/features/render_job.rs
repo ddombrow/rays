@@ -196,6 +196,10 @@ impl Renders {
     }
 
     fn run(&self, id: u64, scene: Scene, base: PathBuf, out: Option<Output>, engine: Engine, cancel: &AtomicBool) {
+        let scene = match rays::displace::bake(scene) {
+            Ok(s) => s,
+            Err(e) => return self.finish(id, State::Failed, e),
+        };
         let mut notes = Vec::new();
         let mut device = String::new();
         let rendered = match engine {

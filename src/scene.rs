@@ -101,6 +101,14 @@ pub struct Settings {
     /// Run the AI denoiser (Open Image Denoise) on the final image.
     #[serde(default = "default_true")]
     pub denoise: bool,
+    /// Displacement dicing: the longest a displaced triangle's edge may
+    /// look on screen, in pixels (see `displace`).
+    #[serde(default = "default_dicing")]
+    pub dicing: f64,
+}
+
+fn default_dicing() -> f64 {
+    2.0
 }
 
 fn default_true() -> bool {
@@ -113,7 +121,18 @@ fn default_noise() -> f64 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { width: 640, height: 480, samples: 64, bounces: 8, exposure: 0.0, clamp: 10.0, seed: 0, noise_threshold: default_noise(), denoise: true }
+        Settings {
+            width: 640,
+            height: 480,
+            samples: 64,
+            bounces: 8,
+            exposure: 0.0,
+            clamp: 10.0,
+            seed: 0,
+            noise_threshold: default_noise(),
+            denoise: true,
+            dicing: default_dicing(),
+        }
     }
 }
 
@@ -238,6 +257,12 @@ pub struct Material {
     /// gradient tilts the shading normal; `bump_strength` is folded in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bump: Option<Func>,
+    /// Displacement: a height in meters (world space, along the surface
+    /// normal) that moves the surface itself. Renderers and exporters don't
+    /// read it: `displace::bake` first turns what uses it into finely diced,
+    /// displaced meshes and clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displace: Option<Func>,
     /// Roughness as a function of the point, clamped to [0, 1] (as Cycles
     /// does); `roughness` then only serves previews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,6 +337,7 @@ impl Default for Material {
             ior: 1.5,
             emission: DVec3::ZERO,
             bump: None,
+            displace: None,
             roughness_fn: None,
             metallic_fn: None,
             transmission_fn: None,

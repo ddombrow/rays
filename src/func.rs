@@ -18,6 +18,8 @@
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
+
+use crate::texture::{TexRef, Texture};
 use smallvec::SmallVec;
 
 /// One instruction. Arguments are indices of earlier instructions.
@@ -66,6 +68,9 @@ pub enum Op {
     /// A cell pattern at (a, b, c): Cycles' White Noise on the unit cell, or
     /// its Voronoi texture.
     Cellular(Cellular, u32, u32, u32),
+    /// Channel `ch` (0..4: r, g, b, a) of texture `tex` (an index into
+    /// `Func::textures`) at (u, v): Cycles' Image Texture, Linear, Repeat.
+    Image(u16, u8, u32, u32),
 }
 
 /// The cell patterns, each a port of a Cycles texture so exports match.
@@ -93,6 +98,7 @@ impl Op {
             Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Rem(a, b) | Pow(a, b) | Atan2(a, b) | Min(a, b)
             | Max(a, b) | Lt(a, b) | Le(a, b) | Eq(a, b) => SmallVec::from_slice(&[a, b]),
             Select(a, b, c) | Noise(a, b, c) | Cellular(_, a, b, c) => SmallVec::from_slice(&[a, b, c]),
+            Image(_, _, a, b) => SmallVec::from_slice(&[a, b]),
             Powi(a, _) | Neg(a) | Sin(a) | Cos(a) | Tan(a) | Asin(a) | Acos(a) | Atan(a) | Sqrt(a) | Abs(a)
             | Floor(a) | Ceil(a) | Round(a) | Exp(a) | Ln(a) => SmallVec::from_slice(&[a]),
         }
@@ -118,6 +124,7 @@ impl Op {
             Select(a, b, c) => Select(f(a), f(b), f(c)),
             Noise(a, b, c) => Noise(f(a), f(b), f(c)),
             Cellular(k, a, b, c) => Cellular(k, f(a), f(b), f(c)),
+            Image(t, ch, a, b) => Image(t, ch, f(a), f(b)),
             Powi(a, n) => Powi(f(a), n),
             Neg(a) => Neg(f(a)),
             Sin(a) => Sin(f(a)),
@@ -143,6 +150,9 @@ impl Op {
 pub struct Func {
     pub ops: Vec<Op>,
     pub outputs: Vec<u32>,
+    /// The images `Op::Image` reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<TexRef>,
 }
 
 /// Numbers a tape can be evaluated over.
@@ -178,11 +188,12 @@ pub trait Arith: Copy {
     fn ln(self) -> Self;
     fn noise(x: Self, y: Self, z: Self) -> Self;
     fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self;
+    fn image(t: &Texture, ch: usize, u: Self, v: Self) -> Self;
 }
 
 /// Apply one op to already-computed registers.
 #[inline]
-pub fn apply<T: Arith>(op: &Op, r: &[T], p: [T; 3]) -> T {
+pub fn apply<T: Arith>(op: &Op, r: &[T], p: [T; 3], textures: &[TexRef]) -> T {
     use Op::*;
     let g = |i: u32| r[i as usize];
     match *op {
@@ -220,6 +231,10 @@ pub fn apply<T: Arith>(op: &Op, r: &[T], p: [T; 3]) -> T {
         Ln(a) => g(a).ln(),
         Noise(a, b, c) => T::noise(g(a), g(b), g(c)),
         Cellular(k, a, b, c) => T::cellular(k, g(a), g(b), g(c)),
+        Image(t, ch, u, v) => match textures.get(t as usize) {
+            Some(tex) => T::image(&tex.0, ch as usize, g(u), g(v)),
+            None => T::konst(0.0),
+        },
     }
 }
 
@@ -228,7 +243,7 @@ impl Func {
     pub fn eval_all<T: Arith>(&self, p: [T; 3], out: &mut [T]) {
         let mut r: SmallVec<[T; 256]> = SmallVec::with_capacity(self.ops.len());
         for op in &self.ops {
-            let v = apply(op, &r, p);
+            let v = apply(op, &r, p, &self.textures);
             r.push(v);
         }
         for (o, &i) in out.iter_mut().zip(&self.outputs) {
@@ -360,6 +375,9 @@ impl Arith for f64 {
     }
     fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
         cellular(kind, DVec3::new(x, y, z)).0
+    }
+    fn image(t: &Texture, ch: usize, u: Self, v: Self) -> Self {
+        t.sample(ch, u, v).0
     }
 }
 
@@ -504,6 +522,10 @@ impl Arith for Dual {
     fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
         let (v, d) = cellular(kind, DVec3::new(x.v, y.v, z.v));
         Dual { v, g: x.g * d.x + y.g * d.y + z.g * d.z }
+    }
+    fn image(t: &Texture, ch: usize, u: Self, v: Self) -> Self {
+        let (val, du, dv) = t.sample(ch, u.v, v.v);
+        Dual { v: val, g: Self::scale(u.g, du) + Self::scale(v.g, dv) }
     }
 }
 
@@ -788,6 +810,11 @@ impl Arith for Interval {
         let v = noise(0.5 * lo + 0.5 * hi).0;
         Interval { lo: (v - r).max(-NOISE_MAX), hi: (v + r).min(NOISE_MAX) }
     }
+    fn image(t: &Texture, ch: usize, _u: Self, _v: Self) -> Self {
+        // bilinear blends stay within the channel's range
+        let (lo, hi) = t.range[ch.min(3)];
+        Interval { lo: (lo as f64).min(0.0), hi: (hi as f64).max(0.0) }
+    }
     fn cellular(kind: Cellular, x: Self, y: Self, z: Self) -> Self {
         let lo = DVec3::new(x.lo, y.lo, z.lo);
         let hi = DVec3::new(x.hi, y.hi, z.hi);
@@ -990,7 +1017,7 @@ mod tests {
     /// x² + sin(y) − z, written as a tape.
     fn sample() -> Func {
         use Op::*;
-        Func { ops: vec![X, Y, Z, Mul(0, 0), Sin(1), Add(3, 4), Sub(5, 2)], outputs: vec![6] }
+        Func { ops: vec![X, Y, Z, Mul(0, 0), Sin(1), Add(3, 4), Sub(5, 2)], outputs: vec![6], textures: vec![] }
     }
 
     #[test]
@@ -1013,12 +1040,21 @@ mod tests {
     fn intervals_contain_samples() {
         use Op::*;
         let unary = [Neg(0), Sin(0), Cos(0), Tan(0), Asin(0), Acos(0), Atan(0), Sqrt(0), Abs(0), Floor(0), Ceil(0), Round(0), Exp(0), Ln(0), Powi(0, 2), Powi(0, 3), Powi(0, -2)];
-        let binary = [Add(0, 1), Sub(0, 1), Mul(0, 1), Div(0, 1), Rem(0, 1), Pow(0, 1), Atan2(0, 1), Min(0, 1), Max(0, 1), Lt(0, 1), Le(0, 1), Eq(0, 1), Select(0, 1, 2), Noise(0, 1, 2), Cellular(self::Cellular::Cell, 0, 1, 2), Cellular(self::Cellular::Worley, 0, 1, 2), Cellular(self::Cellular::WorleyEdge, 0, 1, 2), Cellular(self::Cellular::WorleyId, 0, 1, 2)];
+        let binary = [Add(0, 1), Sub(0, 1), Mul(0, 1), Div(0, 1), Rem(0, 1), Pow(0, 1), Atan2(0, 1), Min(0, 1), Max(0, 1), Lt(0, 1), Le(0, 1), Eq(0, 1), Select(0, 1, 2), Noise(0, 1, 2), Cellular(self::Cellular::Cell, 0, 1, 2), Cellular(self::Cellular::Worley, 0, 1, 2), Cellular(self::Cellular::WorleyEdge, 0, 1, 2), Cellular(self::Cellular::WorleyId, 0, 1, 2), Image(0, 0, 0, 1), Image(0, 3, 1, 2)];
         let mut rng = 1u64;
         let mut rand = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (rng >> 11) as f64 / (1u64 << 53) as f64
         };
+        // a 3×2 texture with alpha
+        let texels = vec![[0.1, 0.9, 0.3, 1.0], [0.7, 0.2, 0.5, 0.0], [0.4, 0.4, 0.8, 0.5], [0.0, 1.0, 0.2, 0.3], [0.9, 0.6, 0.1, 0.8], [0.3, 0.0, 1.0, 0.6]];
+        let mut range = [(f32::MAX, f32::MIN); 4];
+        for t in &texels {
+            for (r, &c) in range.iter_mut().zip(t.iter()) {
+                *r = (r.0.min(c), r.1.max(c));
+            }
+        }
+        let tex = [TexRef(std::sync::Arc::new(Texture { path: Default::default(), width: 3, height: 2, texels, range }))];
         for op in unary.iter().chain(&binary) {
             for _ in 0..300 {
                 let mut ivs = [Interval::point(0.0); 3];
@@ -1028,10 +1064,10 @@ mod tests {
                     *iv = Interval::new(c - w, c + w);
                 }
                 let regs: Vec<Interval> = ivs.to_vec();
-                let r = apply(op, &regs, ivs);
+                let r = apply(op, &regs, ivs, &tex);
                 for _ in 0..30 {
                     let pts: Vec<f64> = ivs.iter().map(|iv| iv.lo + rand() * iv.width()).collect();
-                    let v = apply(op, &pts, [pts[0], pts[1], pts[2]]);
+                    let v = apply(op, &pts, [pts[0], pts[1], pts[2]], &tex);
                     if v.is_nan() {
                         continue;
                     }

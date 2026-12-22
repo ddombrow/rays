@@ -251,11 +251,61 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
             parts.push(plane_grid(transform, *material, oi, detail.plane_extent));
             continue;
         }
+        solid_parts(scene, oi, detail, &mut parts);
+    }
+    parts
+}
+
+/// One top-level object's triangles in world space, one part per material
+/// (placements of shared meshes written out).
+pub fn object_parts(scene: &Scene, oi: usize, detail: &Detail) -> Vec<MeshPart> {
+    let obj = &scene.objects[oi];
+    let mut parts: Vec<MeshPart> = Vec::new();
+    if only_instances(obj) {
+        let mut found = Vec::new();
+        collect_instances(obj, &mut found);
+        for (mesh, material, transform) in found {
+            let (positions, normals, indices) = mesh_triangles(&scene.meshes[mesh]);
+            let nt = transform.inverse().transpose();
+            let base = match parts.iter().position(|p| p.material == material) {
+                Some(i) => i,
+                None => {
+                    parts.push(MeshPart { positions: vec![], normals: vec![], indices: vec![], material, object: oi, instances: vec![] });
+                    parts.len() - 1
+                }
+            };
+            let part = &mut parts[base];
+            let off = part.positions.len() as u32;
+            let flip = transform.determinant() < 0.0;
+            for (p, n) in positions.iter().zip(&normals) {
+                let q = transform.transform_point3(DVec3::from_array(p.map(|x| x as f64)));
+                let m = nt.transform_vector3(DVec3::from_array(n.map(|x| x as f64))).normalize_or_zero();
+                part.positions.push(q.as_vec3().to_array());
+                part.normals.push(m.as_vec3().to_array());
+            }
+            for t in indices.chunks(3) {
+                let t = if flip { [t[0], t[2], t[1]] } else { [t[0], t[1], t[2]] };
+                part.indices.extend(t.map(|i| i + off));
+            }
+        }
+        return parts;
+    }
+    if let Node::Primitive { shape: Shape::Plane, transform, material, .. } = obj {
+        return vec![plane_grid(transform, *material, oi, detail.plane_extent)];
+    }
+    solid_parts(scene, oi, detail, &mut parts);
+    parts
+}
+
+/// Mesh object `oi` through Manifold, adding one part per material.
+fn solid_parts(scene: &Scene, oi: usize, detail: &Detail, parts: &mut Vec<MeshPart>) {
+    let obj = &scene.objects[oi];
+    {
         let first = parts.len();
         let mut mesher = Mesher { detail, meshes: &scene.meshes, id_material: Vec::new() };
         let solid = mesher.node(obj);
         if solid.is_empty() {
-            continue;
+            return;
         }
         // positions + normals (props 3..6)
         let gl = solid.calculate_normals(SHARP_ANGLE).to_meshgl();
@@ -296,7 +346,6 @@ pub fn mesh_scene(scene: &Scene, detail: &Detail) -> Vec<MeshPart> {
             }
         }
     }
-    parts
 }
 
 #[cfg(test)]

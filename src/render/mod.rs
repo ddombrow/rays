@@ -110,6 +110,7 @@ fn offset(p: DVec3, n: DVec3, dir: DVec3) -> DVec3 {
 
 impl<'a> Renderer<'a> {
     pub fn new(scene: &'a Scene, base_dir: &Path) -> Result<Renderer<'a>, String> {
+        crate::displace::require_baked(scene)?;
         Ok(Renderer { scene, world: World::new(scene), env: Env::new(&scene.sky, base_dir)? })
     }
 

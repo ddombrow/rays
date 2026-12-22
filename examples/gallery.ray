@@ -1,0 +1,74 @@
+// A small gallery hung with rays' own renders: image textures mapped onto
+// the pictures with `image(file, u, v)`. u runs left to right across the
+// picture, v from its bottom edge up; images repeat outside 0..1.
+// The floorboards get a shade each from `cell`, the plaster a little bump.
+
+settings { width 1280  height 720  samples 256 }
+
+camera {
+  position <0.4, 1.5, -1.6>
+  look_at  <-0.2, 1.35, 3>
+  fov 60
+}
+
+sky { color #000000 }
+
+// ---------------------------------------------------------------- room
+fn plaster(p) = 0.0004 * fbm(p * 40, 4)
+let wall = material { color #d8d2c6  roughness 0.9  bump plaster }
+box { min <-4, 0, 3>  max <4, 3.2, 3.2>  material wall }            // the picture wall
+box { min <3, 0, -3>  max <3.2, 3.2, 3.2>  material wall }          // on the left
+box { min <-3.2, 0, -3>  max <-3, 3.2, 3.2>  material wall }        // on the right
+box { min <-4, 3.2, -3>  max <4, 3.3, 3.2>  material { color #f2efe8  roughness 0.95 } }
+
+// oak floorboards, 14 cm wide and 1.2 m long, staggered row by row
+let board = 0.14
+fn row(p) = floor(p.z / board)
+fn along(p) = p.x / 1.2 + 0.37 * row(p)
+fn board_shade(p) = cell(<along(p), row(p), 0>)
+fn grain(p) = 0.5 + 0.5 * fbm(<p.x * 2, p.y, p.z * 40>, 4)
+fn gap(p) = min(min((p.z / board) % 1, 1 - (p.z / board) % 1) * board, min(along(p) % 1, 1 - along(p) % 1) * 1.2)
+fn oak(p) = mix(#2a1c10, mix(mix(#7a5532, #a77b4c, board_shade(p)), #5e3f22, 0.35 * grain(p)), smoothstep(0.0005, 0.0015, gap(p)))
+fn boards_h(p) = 0.0006 * smoothstep(0.0005, 0.002, gap(p)) + 0.00015 * grain(p)
+box { min <-4, -0.1, -3>  max <4, 0, 3.2>  material { color oak  roughness 0.45  bump boards_h } }
+
+// ---------------------------------------------------------------- pictures
+// file, centre x (seen from the room, +x is on the left), width, height
+let pictures = [
+  ["maps/forest.png", 1.75, 1.2, 0.675],
+  ["maps/terrain.png", 0, 1.6, 0.9],
+  ["maps/teapot.png", -1.6, 0.8, 0.6],
+]
+let middle = 1.55                       // picture centres' height
+let frame = material { color #1c1a18  roughness 0.35 }
+
+for pic in pictures {
+  let file = pic[0]
+  let cx = pic[1]
+  let w = pic[2]
+  let h = pic[3]
+  let y0 = middle - h / 2
+  // u grows toward -x, which is to the right as you face the wall
+  fn shown(p) = image(file, 0.5 - (p.x - cx) / w, (p.y - y0) / h)
+  box { min <cx - w / 2, y0, 2.97>  max <cx + w / 2, y0 + h, 2.985>  material { color shown  roughness 0.6 } }
+  // a white mount and a black frame
+  let m = 0.08
+  let f = 0.045
+  box { min <cx - w / 2 - m, y0 - m, 2.985>  max <cx + w / 2 + m, y0 + h + m, 2.99>  material { color #f4f1ea  roughness 0.9 } }
+  box { min <cx - w / 2 - m - f, y0 - m - f, 2.95>  max <cx - w / 2 - m, y0 + h + m + f, 3>  material frame }
+  box { min <cx + w / 2 + m, y0 - m - f, 2.95>  max <cx + w / 2 + m + f, y0 + h + m + f, 3>  material frame }
+  box { min <cx - w / 2 - m, y0 - m - f, 2.95>  max <cx + w / 2 + m, y0 - m, 3>  material frame }
+  box { min <cx - w / 2 - m, y0 + h + m, 2.95>  max <cx + w / 2 + m, y0 + h + m + f, 3>  material frame }
+  // a picture light above it, aimed at the picture
+  rect_light { center <cx, y0 + h + m + 0.35, 2.55>  look_at <cx, middle, 3>  width w * 0.8  height 0.06  power 60  color #ffe6c4 }
+}
+
+// ceiling light for the room
+rect_light { center <0, 3.19, 0.5>  width 1.2  height 0.6  power 160  color #fff4e6 }
+
+// a bench to sit and look
+let bench = material { color #3b2a1c  roughness 0.4 }
+box { min <-0.9, 0.42, 1.0>  max <0.9, 0.47, 1.4>  material bench }
+for x in [-0.8, 0.8] {
+  box { min <x - 0.04, 0, 1.05>  max <x + 0.04, 0.42, 1.35>  material bench }
+}
